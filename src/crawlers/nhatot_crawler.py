@@ -3,22 +3,21 @@ import json
 import sys
 import time
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime
 from itertools import count
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Literal
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
-from uuid import uuid4
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from configs.settings import load_settings
-from src.crawlers.raw_listing import RawListing
-from src.storage.s3_client import S3UploadError, upload_json
+from src.crawlers.base_crawler import BaseCrawler
+from src.crawlers.raw_listing import CrawlTransaction, RawListing, Transaction
+from src.storage.s3_client import S3UploadError
+from src.utils.listing_utils import USER_AGENT, VIETNAM_TIMEZONE, vietnam_date
 
 
 LISTINGS_URL = "https://gateway.chotot.com/v1/public/ad-listing"
@@ -33,15 +32,13 @@ PROPERTY_TYPES = {
     "1040": "land",
     "1050": "room",
 }
-VIETNAM_TIMEZONE = timezone(timedelta(hours=7))
-Transaction = Literal["sale", "rent"]
 TRANSACTION_CODES: dict[Transaction, str] = {"sale": "s", "rent": "u"}
 
 
 def fetch_json(url: str) -> object:
     request = Request(url, headers={
         "Accept": "application/json",
-        "User-Agent": "Property-Market-Analytics/1.0",
+        "User-Agent": USER_AGENT,
     })
     with urlopen(request, timeout=15) as response:
         return json.load(response)
@@ -104,11 +101,11 @@ def fetch_listing_detail(listing_id: str) -> dict:
     return detail
 
 
-def vietnam_date(timestamp_ms: int | None) -> str | None:
+def publication_date(timestamp_ms: int | None) -> str | None:
     if type(timestamp_ms) is not int or timestamp_ms <= 0:
         return None
     try:
-        return datetime.fromtimestamp(timestamp_ms / 1000, VIETNAM_TIMEZONE).date().isoformat()
+        return vietnam_date(datetime.fromtimestamp(timestamp_ms / 1000, VIETNAM_TIMEZONE))
     except (OSError, OverflowError, ValueError):
         return None
 
@@ -133,7 +130,6 @@ def build_listing(
         ad.get("share_url") or ad.get("url")
         or f"https://www.nhatot.com/{quote(listing_id, safe='')}.htm"
     )
-    videos = media_urls(ad.get("videos"))
     return {
         "source": "nhatot",
         "source_listing_id": listing_id,
@@ -148,7 +144,6 @@ def build_listing(
         "bedrooms": ad.get("rooms"),
         "bathrooms": ad.get("toilets"),
         "direction": ad.get("direction"),
-        "balcony_direction": ad.get("balconydirection"),
         "legal_status": ad.get("property_legal_document"),
         "furnishing": ad.get("furnishing_sell"),
         "project_name": ad.get("pty_project_name") or ad.get("project_name"),
@@ -157,12 +152,9 @@ def build_listing(
         "ward": ad.get("ward_name") or ad.get("sub_area_name"),
         "street": ad.get("street_name"),
         "address": ad.get("address"),
-        "latitude": ad.get("latitude"),
-        "longitude": ad.get("longitude"),
-        "published_date": vietnam_date(ad.get("orig_list_time")),
+        "published_date": publication_date(ad.get("orig_list_time")),
         "listing_status": ad.get("status"),
         "image_urls": media_urls(ad.get("images")) or None,
-        "video_url": videos[0] if videos else None,
         "scraped_at": scraped_at,
         "crawl_run_id": crawl_run_id,
     }
@@ -178,9 +170,11 @@ def iter_ads(
 ) -> Iterator[dict]:
     offset = 0
     seen_pages: set[frozenset[str]] = set()
-    for _ in count() if pages is None else range(pages):
+    for page_number in count(1) if pages is None else range(1, pages + 1):
         if offset >= SEARCH_WINDOW:
             raise ValueError(f"Nha Tot search window reached for {transaction}, region {region}, area {area}.")
+        if pages is not None:
+            print(f"Reading Nha Tot {transaction} page {page_number}/{pages}.", file=sys.stderr, flush=True)
         if first_ads is None:
             time.sleep(1)
             ads, _ = fetch_listings(region, min(page_size, SEARCH_WINDOW - offset), offset, transaction, area)
@@ -221,64 +215,60 @@ def iter_region_ads(region: int, areas: tuple[int, ...], page_size: int, transac
         yield from iter_ads(region, None, None, page_size, transaction, first_ads)
 
 
-def crawl_listings(
-    region: int | None,
-    pages: int | None,
-    page_size: int,
-    transaction: Literal["sale", "rent", "both"] = "sale",
-) -> list[RawListing]:
-    if page_size < 1 or (pages is not None and pages < 1) or (region is not None and region < 1):
-        raise ValueError("Region, pages, and page size must be positive integers.")
+class NhaTotCrawler(BaseCrawler):
+    source = "nhatot"
+    name = "Nha Tot"
 
-    scraped_at = datetime.now(UTC).isoformat()
-    crawl_run_id = uuid4().hex
-    ads_by_id: dict[str, tuple[dict, Transaction]] = {}
-    transactions = TRANSACTION_CODES if transaction == "both" else (transaction,)
-    if pages is None:
-        regions = fetch_region_areas()
-        if region is not None:
-            regions = {region: regions.get(region, ())}
+    def __init__(
+        self, *, transaction: CrawlTransaction = "both", region: int | None = None,
+        pages: int | None = None, page_size: int = 30, limit: int | None = None,
+    ) -> None:
+        super().__init__(transaction)
+        if any(value is not None and value < 1 for value in (region, pages, page_size, limit)):
+            raise ValueError("Region, pages, page size, and limit must be positive integers.")
+        self.region = region
+        self.pages = pages
+        self.page_size = page_size
+        self.limit = limit
 
-    for listing_transaction in transactions:
-        if pages is None:
-            ads = (
-                ad
-                for region_id, areas in regions.items()
-                for ad in iter_region_ads(region_id, areas, page_size, listing_transaction)
-            )
-        else:
-            ads = iter_ads(region, None, pages, page_size, listing_transaction)
-        for ad in ads:
-            ads_by_id.setdefault(str(ad["list_id"]), (ad, listing_transaction))
+    def crawl(self, now: datetime, run_id: str) -> list[RawListing]:
+        ads_by_id: dict[str, tuple[dict, Transaction]] = {}
+        regions = fetch_region_areas() if self.pages is None else {}
+        if regions and self.region is not None:
+            regions = {self.region: regions.get(self.region, ())}
 
-    records: list[RawListing] = []
-    for listing_id, (ad, listing_transaction) in ads_by_id.items():
-        if not ad.get("address"):
-            time.sleep(0.7)
-            for field, value in fetch_listing_detail(listing_id).items():
-                if ad.get(field) in (None, "", [], {}):
-                    ad[field] = value
-        records.append(build_listing(ad, scraped_at, crawl_run_id, listing_transaction))
-    return records
+        for transaction in self.transactions:
+            if self.pages is None:
+                ads = (
+                    ad
+                    for region_id, areas in regions.items()
+                    for ad in iter_region_ads(region_id, areas, self.page_size, transaction)
+                )
+            else:
+                ads = iter_ads(self.region, None, self.pages, self.page_size, transaction)
+            start_count = len(ads_by_id)
+            for ad in ads:
+                ads_by_id.setdefault(str(ad["list_id"]), (ad, transaction))
+                if self.limit is not None and len(ads_by_id) - start_count >= self.limit:
+                    break
 
-
-def serialize_listings(records: list[RawListing]) -> bytes:
-    for record in records:
-        if record.keys() != RawListing.__required_keys__:
-            raise ValueError("Raw listing fields must match src.crawlers.raw_listing.RawListing.")
-
-    document = json.dumps(records, ensure_ascii=False, indent=2, allow_nan=False)
-    return (document + "\n").encode("utf-8")
-
-
-def write_json(records: list[RawListing], output: Path) -> bytes:
-    content = serialize_listings(records)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output.parent) as temp_dir:
-        staged_output = Path(temp_dir) / output.name
-        staged_output.write_bytes(content)
-        staged_output.replace(output)
-    return content
+        records = []
+        scraped_at = now.isoformat()
+        details_needed = sum(not ad.get("address") for ad, _ in ads_by_id.values())
+        details_checked = 0
+        if details_needed:
+            print(f"Checking missing addresses for {details_needed} Nha Tot listings.", file=sys.stderr, flush=True)
+        for listing_id, (ad, transaction) in ads_by_id.items():
+            if not ad.get("address"):
+                time.sleep(0.7)
+                for field, value in fetch_listing_detail(listing_id).items():
+                    if ad.get(field) in (None, "", [], {}):
+                        ad[field] = value
+                details_checked += 1
+                if details_checked % 25 == 0 or details_checked == details_needed:
+                    print(f"Checked {details_checked}/{details_needed} Nha Tot listing details.", file=sys.stderr, flush=True)
+            records.append(build_listing(ad, scraped_at, run_id, transaction))
+        return records
 
 
 def main() -> int:
@@ -303,28 +293,15 @@ def main() -> int:
         parser.error("Set S3_BUCKET in .env or pass --s3-bucket to upload to S3.")
 
     try:
-        records = crawl_listings(args.region, args.pages, args.page_size, args.transaction)
-        if args.output is None:
-            content = serialize_listings(records)
-        else:
-            content = write_json(records, args.output)
-            print(f"Wrote {len(records)} Nha Tot listings to {args.output}", file=sys.stderr)
-    except (OSError, ValueError) as error:
+        crawler = NhaTotCrawler(
+            transaction=args.transaction, region=args.region, pages=args.pages, page_size=args.page_size,
+        )
+        records = crawler.run(bucket=args.s3_bucket, output=args.output)
+    except (OSError, S3UploadError, ValueError) as error:
         parser.exit(1, f"Nha Tot crawl failed: {error}\n")
 
     if not records:
         print("No Nha Tot listings found.", file=sys.stderr)
-    elif args.s3_bucket:
-        first_record = records[0]
-        scraped_at = datetime.fromisoformat(first_record["scraped_at"])
-        crawl_date = scraped_at.astimezone(VIETNAM_TIMEZONE).date().isoformat()
-        key = f"raw/nhatot/date={crawl_date}/{first_record['crawl_run_id']}.json"
-        try:
-            s3_uri = upload_json(args.s3_bucket, key, content)
-        except S3UploadError as error:
-            parser.exit(1, f"S3 upload to s3://{args.s3_bucket}/{key} failed: {error}\n")
-        print(f"Uploaded {len(records)} Nha Tot listings to {s3_uri}", file=sys.stderr)
-
     return 0
 
 
