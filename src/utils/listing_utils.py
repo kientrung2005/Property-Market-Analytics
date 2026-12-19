@@ -1,11 +1,14 @@
 import json
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from src.crawlers.raw_listing import RawListing
+from src.crawlers.raw_listing import Listing, ListingSummary, RawListing, SellerType
 
 
 USER_AGENT = "Property-Market-Analytics/1.0"
@@ -33,11 +36,26 @@ def is_negotiable_price(display: str) -> bool:
     return label in {"thỏa thuận", "thoả thuận"}
 
 
-def serialize_listings(records: list[RawListing]) -> bytes:
-    if any(record.keys() != RawListing.__required_keys__ for record in records):
-        raise ValueError("Raw listing fields must match RawListing.")
-    document = json.dumps(records, ensure_ascii=False, indent=2, allow_nan=False)
-    return (document + "\n").encode("utf-8")
+def summarize_listing(
+    record: RawListing, *, seller_name: str | None = None, seller_type: SellerType | None = None,
+) -> ListingSummary:
+    return cast(ListingSummary, {
+        **{key: value for key, value in record.items() if key in ListingSummary.__required_keys__},
+        "seller_name": seller_name,
+        "seller_type": seller_type,
+    })
+
+
+def serialize_listings(records: Sequence[Listing], *, list_only: bool = False) -> bytes:
+    schema = ListingSummary if list_only else RawListing
+    if any(record.keys() != schema.__required_keys__ for record in records):
+        raise ValueError(f"Listing fields must match {schema.__name__}.")
+    output = BytesIO()
+    with TextIOWrapper(output, encoding="utf-8", newline="\n") as writer:
+        json.dump(records, writer, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        writer.write("\n")
+        writer.flush()
+        return output.getvalue()
 
 
 def write_json(content: bytes, output: Path) -> None:

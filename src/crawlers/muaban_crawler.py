@@ -2,27 +2,30 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Callable, Iterator
 from datetime import datetime
+from itertools import count, islice
 from pathlib import Path
 from time import sleep
 from typing import Literal
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, SoupStrainer
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from configs.settings import load_settings
 from src.crawlers.base_crawler import BaseCrawler
-from src.crawlers.raw_listing import CrawlTransaction, RawListing, Transaction
+from src.crawlers.raw_listing import CrawlTransaction, Listing, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
-from src.utils.listing_utils import fetch_html, is_negotiable_price, vietnam_date
+from src.utils.listing_utils import fetch_html, is_negotiable_price, summarize_listing, vietnam_date
 
 
 BASE_URL = "https://muaban.net"
 HOSTS = {"muaban.net", "www.muaban.net"}
+LISTINGS_PER_PAGE = 20
 SECTIONS = {
     "sale": ("/bat-dong-san/ban-nha-dat-chung-cu", 169),
     "rent": ("/bat-dong-san/cho-thue-nha-dat", 46),
@@ -46,12 +49,13 @@ CATEGORY_GROUPS = {
 LISTING_ID = re.compile(r"-id(\d+)/?$")
 AREA = re.compile(r"^([0-9]+(?:[.,][0-9]+)*)\s*m[²2](?:\s|$)", re.IGNORECASE)
 MONTHLY_PRICE = re.compile(r"/\s*(?:1\s*)?tháng\s*$", re.IGNORECASE)
+LISTING_DATA = SoupStrainer("script", id="__NEXT_DATA__")
 
 
-def fetch_payload(url: str) -> dict:
-    sleep(2.3)
+def fetch_payload(url: str, wait: Callable[[float], None] = sleep) -> dict:
+    wait(2.3)
     try:
-        page = BeautifulSoup(fetch_html(url, HOSTS), "html.parser")
+        page = BeautifulSoup(fetch_html(url, HOSTS), "html.parser", parse_only=LISTING_DATA)
     except HTTPError as error:
         if error.code == 429:
             retry_after = error.headers.get("Retry-After")
@@ -59,7 +63,7 @@ def fetch_payload(url: str) -> dict:
             raise ValueError(f"Muaban.net returned HTTP 429 at {url}.{hint}") from error
         raise
 
-    script = page.select_one("script#__NEXT_DATA__")
+    script = page.find("script", id="__NEXT_DATA__")
     if script is None:
         raise ValueError(f"Muaban.net returned a page without listing data at {url}.")
     payload = json.loads(script.get_text())
@@ -139,6 +143,12 @@ def admin_areas(entry: dict, transaction: Transaction) -> tuple[str | None, str 
         if isinstance(crumb, dict) and (clean_text(crumb.get("url")) or "").startswith(section + "-")
     ]
     province = clean_text(links[0].get("name")) if links else None
+    if not province and entry.get("city_id") is not None:
+        province = next((
+            name for place in entry.get("locations_display") or []
+            if isinstance(place, dict) and place.get("id") == entry["city_id"]
+            and (name := clean_text(place.get("name")))
+        ), None)
     names.extend(name for crumb in links[1:] if (name := clean_text(crumb.get("name"))))
     district = next((name for name in names if name != province and name.startswith(("Quận ", "Huyện ", "Thị xã ", "TP. ", "Thành phố "))), None)
     ward = next((name for name in names if name.startswith(("Phường ", "Xã ", "Thị trấn ", "Đặc khu "))), None)
@@ -154,16 +164,9 @@ def publication_date(value: object) -> str | None:
     return None
 
 
-def image_urls(entry: dict) -> list[str] | None:
-    images = [image.get("url") for image in entry.get("images") or [] if isinstance(image, dict)]
-    urls = [url for url in images if isinstance(url, str) and url.startswith("https://")]
-    if not urls:
-        urls = [url for url in entry.get("covers") or [] if isinstance(url, str) and url.startswith("https://")]
-    return list(dict.fromkeys(urls)) or None
-
-
 def build_listing(
     entry: dict, item: dict, url: str, transaction: Transaction, scraped_at: str, run_id: str,
+    *, list_only: bool = False,
 ) -> RawListing:
     fields = parameters(entry)
     attributes = [
@@ -175,8 +178,9 @@ def build_listing(
         or fields.get("Loại hình nhà ở") or fields.get("Loại hình đất") or clean_text(item.get("category_name"))
     )
     province, district, ward = admin_areas(entry, transaction)
-    body = clean_text(entry.get("body"))
-    description = BeautifulSoup(body, "html.parser").get_text("\n", strip=True) if body else None
+    description = clean_text(entry.get("summary")) if list_only else None
+    if not list_only and (body := clean_text(entry.get("body"))):
+        description = BeautifulSoup(body, "html.parser").get_text("\n", strip=True)
 
     return {
         "source": "muaban",
@@ -202,7 +206,6 @@ def build_listing(
         "address": clean_text(entry.get("address")) or clean_text(entry.get("merge_address")) or clean_text(entry.get("location")),
         "published_date": publication_date(entry.get("publish_at")),
         "listing_status": "active" if entry.get("publish") is True else None,
-        "image_urls": image_urls(entry),
         "scraped_at": scraped_at,
         "crawl_run_id": run_id,
     }
@@ -213,40 +216,30 @@ class MuabanCrawler(BaseCrawler):
     name = "Muaban.net"
 
     def __init__(
-        self, *, transaction: CrawlTransaction = "both", start_page: int = 1, pages: int = 1, limit: int | None = None,
+        self, *, transaction: CrawlTransaction = "both", start_page: int = 1, pages: int | None = 1,
+        limit: int | None = None, detail_workers: int = 1, list_only: bool = False,
     ) -> None:
-        super().__init__(transaction)
-        if min(start_page, pages) < 1 or (limit is not None and limit < 1):
+        super().__init__(transaction, detail_workers, list_only=list_only)
+        if start_page < 1 or (pages is not None and pages < 1) or (limit is not None and limit < 1):
             raise ValueError("--start-page, --pages and --limit must be positive.")
         self.start_page = start_page
         self.pages = pages
         self.limit = limit
 
-    def crawl(self, now: datetime, run_id: str) -> list[RawListing]:
+    def crawl(self, now: datetime, run_id: str) -> list[Listing]:
         return list({
             record["source_listing_id"]: record
-            for transaction in self.transactions
-            for record in self.crawl_transaction(transaction, now, run_id)
+            for group in self.iter_transactions(lambda transaction: self.crawl_transaction(transaction, now, run_id))
+            for record in group
         }.values())
 
-    def crawl_transaction(self, transaction: Transaction, now: datetime, run_id: str) -> list[RawListing]:
+    def crawl_transaction(self, transaction: Transaction, now: datetime, run_id: str) -> list[Listing]:
         section, subcategory = SECTIONS[transaction]
         seen: set[str] = set()
-        records: list[RawListing] = []
+        records: list[Listing] = []
+        scraped_at = now.isoformat()
 
-        for page_number in range(self.start_page, self.start_page + self.pages):
-            print(f"Reading Muaban.net {transaction} page {page_number}.", file=sys.stderr, flush=True)
-            url = BASE_URL + section + (f"?page={page_number}" if page_number > 1 else "")
-            payload = fetch_payload(url)
-            if str(payload.get("query", {}).get("page") or 1) != str(page_number):
-                raise ValueError(f"Muaban.net returned the wrong page for {url}.")
-            group = payload["props"]["pageProps"].get("classified")
-            if not isinstance(group, dict) or not isinstance(items := group.get("items"), list):
-                raise ValueError(f"Muaban.net returned no listing array at {url}.")
-            if not items:
-                break
-
-            new_ids = 0
+        def listing_links(items: list[dict]) -> Iterator[tuple[dict, str]]:
             for item in items:
                 if not isinstance(item, dict) or (item.get("category_id"), item.get("subcategory_id")) != (33, subcategory):
                     continue
@@ -259,27 +252,61 @@ class MuabanCrawler(BaseCrawler):
                     or not location.path.startswith("/bat-dong-san/") or not match or match[1] != listing_id
                 ):
                     raise ValueError(f"Muaban.net returned an invalid listing URL for ad {listing_id}.")
-                if listing_id in seen:
-                    continue
-                seen.add(listing_id)
-                new_ids += 1
+                if listing_id not in seen:
+                    seen.add(listing_id)
+                    yield item, link
 
-                try:
-                    detail = fetch_payload(link)["props"]["pageProps"].get("classified")
-                except HTTPError as error:
-                    if error.code not in (404, 410):
-                        raise
-                    print(f"Listing {listing_id} is no longer available.", file=sys.stderr)
-                    continue
-                if not isinstance(detail, dict) or str(detail.get("id")) != listing_id:
-                    raise ValueError(f"Muaban.net did not return the requested listing {listing_id}.")
-                if detail.get("is_expired") is True or detail.get("publish") is False or detail.get("subcategory_id") != subcategory:
-                    continue
-                records.append(build_listing(detail, item, link, transaction, now.isoformat(), run_id))
-                if self.limit is not None and len(records) == self.limit:
-                    return records
-            if not new_ids:
+        def load_listing(candidate: tuple[dict, str]) -> RawListing | None:
+            item, link = candidate
+            listing_id = str(item["id"])
+            try:
+                detail = fetch_payload(link, self.wait_before_request)["props"]["pageProps"].get("classified")
+            except HTTPError as error:
+                if error.code not in (404, 410):
+                    raise
+                print(f"Listing {listing_id} is no longer available.", file=sys.stderr)
+                return None
+            if not isinstance(detail, dict) or str(detail.get("id")) != listing_id:
+                raise ValueError(f"Muaban.net did not return the requested listing {listing_id}.")
+            if detail.get("is_expired") is True or detail.get("publish") is False or detail.get("subcategory_id") != subcategory:
+                return None
+            return build_listing(detail, item, link, transaction, scraped_at, run_id)
+
+        page_numbers = count(self.start_page) if self.pages is None else range(self.start_page, self.start_page + self.pages)
+        for page_number in page_numbers:
+            self.check_cancelled()
+            print(f"Reading Muaban.net {transaction} page {page_number}.", file=sys.stderr, flush=True)
+            url = BASE_URL + section + (f"?page={page_number}" if page_number > 1 else "")
+            payload = fetch_payload(url, self.wait_before_request)
+            if str(payload.get("query", {}).get("page") or 1) != str(page_number):
+                raise ValueError(f"Muaban.net returned the wrong page for {url}.")
+            group = payload["props"]["pageProps"].get("classified")
+            if not isinstance(group, dict) or not isinstance(items := group.get("items"), list):
+                raise ValueError(f"Muaban.net returned no listing array at {url}.")
+            if not items:
+                break
+
+            previous_ids = len(seen)
+            remaining = self.limit - len(records) if self.limit is not None else None
+            candidates = listing_links(items)
+            if self.list_only:
+                records.extend(islice((
+                    summarize_listing(
+                        build_listing(item, item, link, transaction, scraped_at, run_id, list_only=True),
+                        seller_type="business" if item.get("is_company") is True else None,
+                    )
+                    for item, link in candidates
+                    if item.get("is_expired") is not True and item.get("publish") is not False
+                ), remaining))
+            else:
+                records.extend(self.iter_parallel(candidates, load_listing, remaining))
+            if self.limit is not None and len(records) == self.limit:
+                break
+            if len(seen) == previous_ids:
                 raise ValueError(f"Page {page_number} returned no new {transaction} listing IDs at {url}.")
+            total = group.get("total")
+            if self.pages is None and type(total) is int and page_number * LISTINGS_PER_PAGE >= total:
+                break
 
         return records
 
@@ -291,10 +318,12 @@ def main() -> int:
     parser.add_argument("--pages", type=int, default=1, help="Pages per transaction type (default: 1).")
     parser.add_argument("--limit", type=int, help="Maximum listings per transaction type within those pages.")
     parser.add_argument("--s3-bucket", help="Upload the JSON to raw/muaban/ in this bucket.")
+    parser.add_argument("--list-only", action="store_true", help="Collect fields from listing pages without fetching details.")
     args = parser.parse_args()
     try:
         crawler = MuabanCrawler(
             transaction=args.transaction, start_page=args.start_page, pages=args.pages, limit=args.limit,
+            list_only=args.list_only,
         )
         if args.s3_bucket:
             load_settings()

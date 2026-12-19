@@ -14,7 +14,7 @@ def upload_json(bucket: str, key: str, content: bytes) -> str:
     from botocore.exceptions import BotoCoreError, ClientError
 
     try:
-        with closing(boto3.client("s3")) as client:
+        with closing(boto3.Session().client("s3")) as client:
             client.put_object(
                 Bucket=bucket,
                 Key=key,

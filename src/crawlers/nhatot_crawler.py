@@ -2,7 +2,7 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from itertools import count
 from pathlib import Path
@@ -15,9 +15,9 @@ if not __package__:
 
 from configs.settings import load_settings
 from src.crawlers.base_crawler import BaseCrawler
-from src.crawlers.raw_listing import CrawlTransaction, RawListing, Transaction
+from src.crawlers.raw_listing import CrawlTransaction, Listing, ListingSummary, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
-from src.utils.listing_utils import USER_AGENT, VIETNAM_TIMEZONE, vietnam_date
+from src.utils.listing_utils import USER_AGENT, VIETNAM_TIMEZONE, summarize_listing, vietnam_date
 
 
 LISTINGS_URL = "https://gateway.chotot.com/v1/public/ad-listing"
@@ -110,18 +110,6 @@ def publication_date(timestamp_ms: int | None) -> str | None:
         return None
 
 
-def media_urls(items: list | None) -> list[str]:
-    if not isinstance(items, list):
-        return []
-
-    urls = []
-    for item in items:
-        url = item.get("url") if isinstance(item, dict) else item
-        if isinstance(url, str) and url.startswith(("https://", "http://")):
-            urls.append(url)
-    return urls
-
-
 def build_listing(
     ad: dict, scraped_at: str, crawl_run_id: str, transaction: Transaction = "sale"
 ) -> RawListing:
@@ -154,7 +142,6 @@ def build_listing(
         "address": ad.get("address"),
         "published_date": publication_date(ad.get("orig_list_time")),
         "listing_status": ad.get("status"),
-        "image_urls": media_urls(ad.get("images")) or None,
         "scraped_at": scraped_at,
         "crawl_run_id": crawl_run_id,
     }
@@ -167,6 +154,7 @@ def iter_ads(
     page_size: int,
     transaction: Transaction,
     first_ads: list[dict] | None = None,
+    *, wait: Callable[[float], None] = time.sleep,
 ) -> Iterator[dict]:
     offset = 0
     seen_pages: set[frozenset[str]] = set()
@@ -176,7 +164,7 @@ def iter_ads(
         if pages is not None:
             print(f"Reading Nha Tot {transaction} page {page_number}/{pages}.", file=sys.stderr, flush=True)
         if first_ads is None:
-            time.sleep(1)
+            wait(1)
             ads, _ = fetch_listings(region, min(page_size, SEARCH_WINDOW - offset), offset, transaction, area)
         else:
             ads, first_ads = first_ads, None
@@ -203,16 +191,19 @@ def iter_ads(
         offset += len(ads)
 
 
-def iter_region_ads(region: int, areas: tuple[int, ...], page_size: int, transaction: Transaction) -> Iterator[dict]:
-    time.sleep(1)
+def iter_region_ads(
+    region: int, areas: tuple[int, ...], page_size: int, transaction: Transaction,
+    *, wait: Callable[[float], None] = time.sleep,
+) -> Iterator[dict]:
+    wait(1)
     first_ads, total = fetch_listings(region, min(page_size, SEARCH_WINDOW), 0, transaction)
     if total == REPORTED_TOTAL_LIMIT and areas:
         if any(not isinstance(ad, dict) or ad.get("area_v2") not in areas for ad in first_ads):
             raise ValueError(f"The Nha Tot area catalogue does not cover all observed listings in region {region}.")
         for area in areas:
-            yield from iter_ads(region, area, None, page_size, transaction)
+            yield from iter_ads(region, area, None, page_size, transaction, wait=wait)
     else:
-        yield from iter_ads(region, None, None, page_size, transaction, first_ads)
+        yield from iter_ads(region, None, None, page_size, transaction, first_ads, wait=wait)
 
 
 class NhaTotCrawler(BaseCrawler):
@@ -222,8 +213,9 @@ class NhaTotCrawler(BaseCrawler):
     def __init__(
         self, *, transaction: CrawlTransaction = "both", region: int | None = None,
         pages: int | None = None, page_size: int = 30, limit: int | None = None,
+        detail_workers: int = 1, list_only: bool = False,
     ) -> None:
-        super().__init__(transaction)
+        super().__init__(transaction, detail_workers, list_only=list_only)
         if any(value is not None and value < 1 for value in (region, pages, page_size, limit)):
             raise ValueError("Region, pages, page size, and limit must be positive integers.")
         self.region = region
@@ -231,43 +223,87 @@ class NhaTotCrawler(BaseCrawler):
         self.page_size = page_size
         self.limit = limit
 
-    def crawl(self, now: datetime, run_id: str) -> list[RawListing]:
-        ads_by_id: dict[str, tuple[dict, Transaction]] = {}
+    def iter_transaction_ads(
+        self, transaction: Transaction, regions: dict[int, tuple[int, ...]], seen: set[str],
+    ) -> Iterator[dict]:
+        def region_ads() -> Iterator[dict]:
+            for region_id, areas in regions.items():
+                self.check_cancelled()
+                print(f"Reading Nha Tot {transaction} region {region_id}.", file=sys.stderr, flush=True)
+                yield from iter_region_ads(region_id, areas, self.page_size, transaction, wait=self.wait_before_request)
+
+        ads = region_ads() if self.pages is None else iter_ads(
+            self.region, None, self.pages, self.page_size, transaction, wait=self.wait_before_request,
+        )
+        start_count = len(seen)
+        for ad in ads:
+            self.check_cancelled()
+            identifier = str(ad["list_id"])
+            if identifier in seen:
+                continue
+            seen.add(identifier)
+            yield ad
+            if self.limit is not None and len(seen) - start_count >= self.limit:
+                break
+
+    def crawl(self, now: datetime, run_id: str) -> list[Listing]:
+        scraped_at = now.isoformat()
         regions = fetch_region_areas() if self.pages is None else {}
         if regions and self.region is not None:
             regions = {self.region: regions.get(self.region, ())}
 
-        for transaction in self.transactions:
-            if self.pages is None:
-                ads = (
-                    ad
-                    for region_id, areas in regions.items()
-                    for ad in iter_region_ads(region_id, areas, self.page_size, transaction)
-                )
-            else:
-                ads = iter_ads(self.region, None, self.pages, self.page_size, transaction)
-            start_count = len(ads_by_id)
-            for ad in ads:
-                ads_by_id.setdefault(str(ad["list_id"]), (ad, transaction))
-                if self.limit is not None and len(ads_by_id) - start_count >= self.limit:
-                    break
+        if self.list_only:
+            def summarize_transaction(transaction: Transaction) -> list[ListingSummary]:
+                records = []
+                for ad in self.iter_transaction_ads(transaction, regions, set()):
+                    record = build_listing(ad, scraped_at, run_id, transaction)
+                    if not record["address"]:
+                        parts = (record["street"], record["ward"], record["district"], record["province"])
+                        record["address"] = ", ".join(dict.fromkeys(part.strip() for part in parts if part and part.strip())) or None
+                    seller = ad.get("account_name")
+                    records.append(summarize_listing(
+                        record,
+                        seller_name=(seller.strip() or None) if isinstance(seller, str) else None,
+                        seller_type="professional" if ad.get("company_ad") is True else None,
+                    ))
+                return records
 
-        records = []
-        scraped_at = now.isoformat()
+            seen: dict[str, Listing] = {}
+            for group in self.iter_transactions(summarize_transaction):
+                for record in group:
+                    seen.setdefault(record["source_listing_id"], record)
+            return list(seen.values())
+
+        ads_by_id: dict[str, tuple[dict, Transaction]] = {}
+        seen_ids: set[str] = set()
+        for transaction in self.transactions:
+            for ad in self.iter_transaction_ads(transaction, regions, seen_ids):
+                ad.pop("images", None)
+                ad.pop("videos", None)
+                ads_by_id[str(ad["list_id"])] = ad, transaction
+
+        records: list[Listing] = []
         details_needed = sum(not ad.get("address") for ad, _ in ads_by_id.values())
         details_checked = 0
         if details_needed:
             print(f"Checking missing addresses for {details_needed} Nha Tot listings.", file=sys.stderr, flush=True)
-        for listing_id, (ad, transaction) in ads_by_id.items():
-            if not ad.get("address"):
-                time.sleep(0.7)
-                for field, value in fetch_listing_detail(listing_id).items():
-                    if ad.get(field) in (None, "", [], {}):
+        def load_listing(item: tuple[dict, Transaction]) -> tuple[RawListing, bool]:
+            ad, transaction = item
+            needs_address = not ad.get("address")
+            if needs_address:
+                self.wait_before_request(0.7)
+                for field, value in fetch_listing_detail(str(ad["list_id"])).items():
+                    if field not in {"images", "videos"} and ad.get(field) in (None, "", [], {}):
                         ad[field] = value
+            return build_listing(ad, scraped_at, run_id, transaction), needs_address
+
+        ads_in_order = (ads_by_id.pop(listing_id) for listing_id in tuple(ads_by_id))
+        for record, checked_address in self.iter_parallel(ads_in_order, load_listing):
+            if checked_address:
                 details_checked += 1
                 if details_checked % 25 == 0 or details_checked == details_needed:
                     print(f"Checked {details_checked}/{details_needed} Nha Tot listing details.", file=sys.stderr, flush=True)
-            records.append(build_listing(ad, scraped_at, run_id, transaction))
+            records.append(record)
         return records
 
 
@@ -287,6 +323,7 @@ def main() -> int:
     )
     parser.add_argument("--page-size", type=int, default=30, help="Listings requested per page (default: 30).")
     parser.add_argument("--output", type=Path, help="Also save a local JSON file at this path.")
+    parser.add_argument("--list-only", action="store_true", help="Collect fields from listing pages without fetching details.")
     parser.add_argument("--s3-bucket", default=settings.s3_bucket, help="Override S3_BUCKET.")
     args = parser.parse_args()
     if not args.s3_bucket and args.output is None:
@@ -295,6 +332,7 @@ def main() -> int:
     try:
         crawler = NhaTotCrawler(
             transaction=args.transaction, region=args.region, pages=args.pages, page_size=args.page_size,
+            list_only=args.list_only,
         )
         records = crawler.run(bucket=args.s3_bucket, output=args.output)
     except (OSError, S3UploadError, ValueError) as error:
