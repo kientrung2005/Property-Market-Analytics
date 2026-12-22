@@ -6,11 +6,10 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from decimal import Decimal
 from itertools import count, islice
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from time import sleep
 from typing import Literal
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
@@ -20,20 +19,21 @@ if not __package__:
 
 from configs.settings import load_settings
 from src.crawlers.base_crawler import BaseCrawler
-from src.crawlers.raw_listing import CrawlTransaction, Listing, ListingSummary, RawListing, Transaction
+from src.crawlers.raw_listing import CrawlTransaction, Listing, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
-from src.utils.listing_utils import VIETNAM_TIMEZONE, fetch_html, is_negotiable_price, vietnam_date
+from src.utils.listing_utils import fetch_html, is_negotiable_price, vietnam_date
+from src.utils.location_utils import normalize_province
 
 
 BASE_URL = "https://bds123.vn"
 HOSTS = {"bds123.vn", "www.bds123.vn"}
+LISTINGS_PER_PAGE = 20
 SECTIONS: dict[Transaction, str] = {"sale": "/mua-ban-nha-dat.html", "rent": "/cho-thue-nha-dat.html"}
 LISTING_ID = re.compile(r"-pr(\d+)\.html$")
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)"
 AREA = re.compile(rf"^({NUMBER})\s*m[²2]", re.IGNORECASE)
 PRICE_UNITS = {"tỷ": 10**9, "tỉ": 10**9, "triệu": 10**6, "nghìn": 1000, "ngàn": 1000, "đồng": 1, "đ": 1}
 PRICE_AMOUNT = re.compile(rf"({NUMBER})\s*({'|'.join(PRICE_UNITS)})\b")
-DATE_TIME = re.compile(r"(?:(\d{1,2}:\d{2})\s+)?(\d{1,2}/\d{1,2}/\d{4})")
 PROPERTY_TYPES = {
     "apartment": ("căn hộ", "chung cư", "condotel"),
     "house": ("nhà riêng", "nhà nguyên căn", "nhà mặt tiền", "nhà mặt phố", "biệt thự", "nhà phố"),
@@ -44,30 +44,12 @@ PROPERTY_TYPES = {
 OFFER_TYPES = {"Apartment": "apartment", "SingleFamilyResidence": "house", "House": "house", "Room": "room"}
 
 
-def fetch_page(url: str, wait: Callable[[float], None] = sleep) -> BeautifulSoup:
-    for attempt in range(2):
-        wait(2.5)
-        try:
-            return BeautifulSoup(fetch_html(url, HOSTS), "html.parser")
-        except URLError as error:
-            if attempt or (isinstance(error, HTTPError) and error.code not in (502, 504)):
-                raise
-        except TimeoutError:
-            if attempt:
-                raise
-    raise ValueError(f"Could not read {url}.")
+def fetch_page(url: str, wait: Callable[[float], None] = sleep, *, interval: float = 1) -> BeautifulSoup:
+    return BeautifulSoup(fetch_html(url, HOSTS, wait=wait, interval=interval), "html.parser")
 
 
 def text(tag: Tag | None) -> str | None:
     return (tag.get_text(" ", strip=True) or None) if tag else None
-
-
-def detail_fields(page: BeautifulSoup) -> dict[str, str]:
-    return {
-        label: value
-        for term in page.select("main dt, section.box dt")
-        if (label := text(term)) and (value := text(term.find_next_sibling("dd")))
-    }
 
 
 def number(value: str, *, group_thousands: bool = False) -> Decimal:
@@ -120,25 +102,6 @@ def price_from_display(
     return int(total) if total > 0 and total == int(total) else None
 
 
-def listing_price(page: BeautifulSoup, transaction: Transaction) -> int | Literal["Thỏa thuận"] | None:
-    label = page.find("span", string="Giá bán" if transaction == "sale" else "Giá thuê")
-    display = (text(label.find_next_sibling("span")) or "") if label else ""
-    structured_price = next((
-        price for entity in schema_entities(page, "RealEstateListing") if (price := offer_price(entity.get("offers")))
-    ), None)
-    return price_from_display(display, transaction, structured_price)
-
-
-def listing_datetime(value: str | None) -> datetime | None:
-    match = DATE_TIME.search(value or "")
-    if match:
-        try:
-            return datetime.strptime(f"{match[1] or '00:00'} {match[2]}", "%H:%M %d/%m/%Y").replace(tzinfo=VIETNAM_TIMEZONE)
-        except ValueError:
-            pass
-    return None
-
-
 def room_count(value: str | None) -> int | None:
     match = re.match(r"^(\d+)\b", value or "")
     return int(match[1]) if match else None
@@ -162,7 +125,7 @@ def list_metadata(page: BeautifulSoup) -> dict[str, dict]:
 
 def build_list_record(
     card: Tag, url: str, identifier: str, transaction: Transaction, scraped_at: str, run_id: str, metadata: dict,
-) -> ListingSummary:
+) -> RawListing:
     offer = metadata.get("offers") or {}
     property_data = offer.get("itemOffered")
     property_data = property_data if isinstance(property_data, dict) else {}
@@ -188,79 +151,25 @@ def build_list_record(
             pass
     display = text(stats.select_one("span.text-emerald")) or ""
     price = price_from_display(display, transaction, offer_price(offer))
+    description = offer.get("description") or text(card.select_one(".post-content > p"))
 
     return {
         "source": "bds123",
         "source_listing_id": identifier,
         "listing_url": url,
         "title": title,
-        "description": offer.get("description") or text(card.select_one(".post-content > p")),
+        "description": description,
         "transaction_type": transaction,
         "property_type": property_type or OFFER_TYPES.get(property_data.get("@type"), "other"),
         "price": price,
         "area": area,
         "bedrooms": room_count(str(property_data.get("numberOfBedrooms"))),
-        "province": location.get("addressRegion") or (places[-1] if len(places) >= 2 else None),
+        "province": normalize_province(location.get("addressRegion")) or normalize_province(places[-1] if len(places) >= 2 else None),
         "district": location.get("addressLocality") or next((part for part in places[:-1] if part.startswith(("Quận ", "Huyện ", "Thị xã "))), None),
         "ward": next((part for part in places if part.startswith(("Phường ", "Xã ", "Thị trấn ", "Đặc khu "))), None),
         "address": address,
         "published_date": published_date,
-        "seller_name": text(card.select_one(".post-content .flex-grow-1.lh-1 .text-body.fw-medium.line-row-1")),
-        "seller_type": None,
         "scraped_at": scraped_at,
-        "crawl_run_id": run_id,
-    }
-
-
-def build_listing(
-    page: BeautifulSoup, url: str, identifier: str, transaction: Transaction, now: datetime, run_id: str,
-) -> RawListing:
-    fields = detail_fields(page)
-    title = text(page.select_one("h1"))
-    if not title or fields.get("Mã tin") != identifier:
-        raise ValueError(f"BDS123 did not return the requested listing {identifier}.")
-
-    category = fields.get("Loại hình nhà ở") or fields.get("Loại hình bất động sản") or fields.get("Loại hình đất")
-    label = (category or "").casefold().removeprefix("bán ").removeprefix("cho thuê ")
-    property_type = next((group for group, labels in PROPERTY_TYPES.items() if label.startswith(labels)), "other")
-    description = page.select_one("#scrollspySection_Mota > div")
-    address = text(page.select_one("#scrollspySection_Bando > p"))
-    if address:
-        address = address.removesuffix("Xem bản đồ lớn").strip() or None
-    places = [part.strip() for part in address.split(",") if part.strip()] if address else []
-    province = places[-1] if len(places) >= 2 else None
-    area_value = fields.get("Diện tích")
-    if not area_value and (area_label := page.find("span", string="Diện tích")):
-        area_value = text(area_label.find_next_sibling("span"))
-    area = AREA.match(area_value or "")
-    published = listing_datetime(fields.get("Ngày đăng"))
-    expires = listing_datetime(fields.get("Ngày hết hạn"))
-
-    return {
-        "source": "bds123",
-        "source_listing_id": identifier,
-        "listing_url": url,
-        "title": title,
-        "description": (description.get_text("\n", strip=True) or None) if description else None,
-        "category": category,
-        "transaction_type": transaction,
-        "property_type": property_type,
-        "price": listing_price(page, transaction),
-        "area": float(number(area[1])) if area else None,
-        "bedrooms": room_count(fields.get("Số phòng ngủ")),
-        "bathrooms": room_count(fields.get("Số phòng vệ sinh")),
-        "direction": fields.get("Hướng chính"),
-        "legal_status": fields.get("Giấy tờ pháp lý"),
-        "furnishing": fields.get("Tình trạng nội thất"),
-        "project_name": fields.get("Dự án") or fields.get("Tên dự án"),
-        "province": province,
-        "district": next((place for place in places[:-1] if place.startswith(("Quận ", "Huyện ", "Thị xã "))), None),
-        "ward": next((place for place in places if place.startswith(("Phường ", "Xã ", "Thị trấn ", "Đặc khu "))), None),
-        "street": next((place for place in places if re.match(r"^(?:\d[^\s]*\s+)?(?:Đường|Phố|Hẻm|Ngõ)\s", place)), None),
-        "address": address,
-        "published_date": published.date().isoformat() if published else None,
-        "listing_status": ("expired" if expires <= now else "active") if expires else None,
-        "scraped_at": now.isoformat(),
         "crawl_run_id": run_id,
     }
 
@@ -271,14 +180,41 @@ class Bds123Crawler(BaseCrawler):
 
     def __init__(
         self, *, transaction: CrawlTransaction = "both", start_page: int = 1, pages: int | None = 1,
-        limit: int | None = None, detail_workers: int = 1, list_only: bool = False,
+        limit: int | None = None, workers: int = 1,
     ) -> None:
-        super().__init__(transaction, detail_workers, list_only=list_only)
+        super().__init__(transaction, workers)
         if start_page < 1 or (pages is not None and pages < 1) or (limit is not None and limit < 1):
             raise ValueError("--start-page, --pages and --limit must be positive.")
         self.start_page = start_page
         self.pages = pages
         self.limit = limit
+
+    def iter_listing_pages(self, transaction: Transaction) -> Iterator[tuple[int, BeautifulSoup]]:
+        section = SECTIONS[transaction]
+
+        def load_page(number: int) -> tuple[int, BeautifulSoup]:
+            self.check_cancelled()
+            print(f"Reading BDS123 {transaction} page {number}.", file=sys.stderr, flush=True)
+            url = BASE_URL + section + (f"?page={number}" if number > 1 else "")
+            return number, fetch_page(url, self.wait_before_request, interval=1)
+
+        first_number, first_page = load_page(self.start_page)
+        heading = text(first_page.select_one("h2.box-title")) or ""
+        total_match = re.match(r"^([\d.,]+)\s+tin\b", heading)
+        total = int(re.sub(r"[.,]", "", total_match[1])) if total_match else None
+        yield first_number, first_page
+        del first_page
+
+        end_page = self.start_page + self.pages - 1 if self.pages is not None else None
+        if total is not None:
+            last_page = max(self.start_page, ceil(total / LISTINGS_PER_PAGE))
+            end_page = min(end_page, last_page) if end_page is not None else last_page
+        numbers = count(self.start_page + 1) if end_page is None else range(self.start_page + 1, end_page + 1)
+        if self.workers > 1 and total is not None:
+            yield from self.iter_parallel(numbers, load_page)
+        else:
+            for number in numbers:
+                yield load_page(number)
 
     def crawl(self, now: datetime, run_id: str) -> list[Listing]:
         return list({
@@ -293,27 +229,16 @@ class Bds123Crawler(BaseCrawler):
         seen: set[str] = set()
         scraped_at = now.isoformat()
 
-        def load_listing(candidate: tuple[str, str]) -> RawListing | None:
-            identifier, url = candidate
-            try:
-                detail = fetch_page(url, self.wait_before_request)
-            except HTTPError as error:
-                if error.code not in (404, 410):
-                    raise
-                print(f"Listing {identifier} is no longer available.", file=sys.stderr)
-                return None
-            return build_listing(detail, url, identifier, transaction, now, run_id)
-
-        page_numbers = count(self.start_page) if self.pages is None else range(self.start_page, self.start_page + self.pages)
-        for page_number in page_numbers:
+        for page_number, page in self.iter_listing_pages(transaction):
             self.check_cancelled()
-            print(f"Reading BDS123 {transaction} page {page_number}.", file=sys.stderr, flush=True)
             page_url = BASE_URL + section + (f"?page={page_number}" if page_number > 1 else "")
-            page = fetch_page(page_url, self.wait_before_request)
             heading = text(page.select_one("h2.box-title")) or ""
             expected = "tin bán nhà đất" if transaction == "sale" else "tin cho thuê nhà đất"
             if expected not in heading.casefold():
                 raise ValueError(f"BDS123 returned an unexpected listing page at {page_url}.")
+            total_match = re.match(r"^([\d.,]+)\s+tin\b", heading)
+            total = int(re.sub(r"[.,]", "", total_match[1])) if total_match else None
+            self.record_page(transaction, empty=page_number == self.start_page and total == 0)
 
             links: dict[str, tuple[str, Tag]] = {}
             for item in page.select("article.post-listing h3.post-title > a[href]"):
@@ -323,20 +248,17 @@ class Bds123Crawler(BaseCrawler):
                     links[match[1]] = (url, item.find_parent("article"))
             new_ids = links.keys() - seen
             if not links and re.match(r"^0\s+tin\b", heading):
+                self.checks[transaction].pagination_finished = True
                 break
             if not new_ids:
                 raise ValueError(f"BDS123 page {page_number} returned no new {transaction} listings.")
 
             remaining = self.limit - len(records) if self.limit is not None else None
-            if self.list_only:
-                metadata = list_metadata(page)
-                records.extend(islice((
-                    build_list_record(card, url, identifier, transaction, scraped_at, run_id, metadata.get(identifier, {}))
-                    for identifier, (url, card) in links.items() if identifier in new_ids
-                ), remaining))
-            else:
-                candidates = ((identifier, url) for identifier, (url, _) in links.items() if identifier in new_ids)
-                records.extend(self.iter_parallel(candidates, load_listing, remaining))
+            metadata = list_metadata(page)
+            records.extend(islice((
+                build_list_record(card, url, identifier, transaction, scraped_at, run_id, metadata.get(identifier, {}))
+                for identifier, (url, card) in links.items() if identifier in new_ids
+            ), remaining))
             if self.limit is not None and len(records) == self.limit:
                 return records
             seen.update(links)
@@ -348,6 +270,7 @@ class Bds123Crawler(BaseCrawler):
                     next_page = True
                     break
             if not next_page:
+                self.checks[transaction].pagination_finished = True
                 break
         return records
 
@@ -359,7 +282,6 @@ def main() -> int:
     parser.add_argument("--pages", type=int, default=1, help="Maximum pages per transaction type.")
     parser.add_argument("--limit", type=int, help="Maximum listings per transaction type within those pages.")
     parser.add_argument("--s3-bucket", help="Override S3_BUCKET in .env.")
-    parser.add_argument("--list-only", action="store_true", help="Collect fields from listing pages without fetching details.")
     parser.add_argument("--dry-run", action="store_true", help="Print JSON without uploading to S3.")
     args = parser.parse_args()
     settings = None if args.dry_run else load_settings()
@@ -370,7 +292,6 @@ def main() -> int:
     try:
         crawler = Bds123Crawler(
             transaction=args.transaction, start_page=args.start_page, pages=args.pages, limit=args.limit,
-            list_only=args.list_only,
         )
         records = crawler.run(bucket=bucket, print_json=args.dry_run)
     except (OSError, S3UploadError, ValueError) as error:
