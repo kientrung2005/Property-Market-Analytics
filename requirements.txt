@@ -1,0 +1,5 @@
+beautifulsoup4==4.12.3
+boto3[crt]==1.45.0
+python-dotenv==1.0.1
+dbt-core==1.12.0
+dbt-postgres==1.11.0

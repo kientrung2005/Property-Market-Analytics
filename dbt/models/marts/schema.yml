@@ -1,0 +1,140 @@
+version: 2
+
+models:
+  - name: dim_source
+    description: Ba website nguồn; khóa cố định theo seed.
+    columns:
+      - name: source_key
+        data_tests: [unique, not_null]
+      - name: source_name
+        data_tests: [unique, not_null]
+
+  - name: dim_property_type
+    description: Loại bất động sản; other và unknown là hai nhóm riêng.
+    columns:
+      - name: property_type_key
+        data_tests: [unique, not_null]
+      - name: property_type_code
+        data_tests: [unique, not_null]
+
+  - name: dim_location
+    description: Giữ địa danh theo nguồn; hiện xác nhận tên tỉnh trong danh mục 34 tỉnh, chưa suy đoán mã hoặc tên xã chuẩn.
+    columns:
+      - name: location_key
+        data_tests: [unique, not_null]
+      - name: mapping_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [province_only, unmapped, unknown]
+
+  - name: dim_date
+    description: Lịch ngày; khóa 0 dành cho ngày đăng chưa biết. Tuần theo ISO và ngày cào theo giờ Việt Nam.
+    columns:
+      - name: date_key
+        data_tests: [unique, not_null]
+      - name: full_date
+        data_tests: [unique]
+
+  - name: dim_price_band
+    description: Nhóm giá bán tổng và giá thuê tháng; thêm nhóm Thỏa thuận và Chưa biết cho mỗi loại giao dịch.
+    columns:
+      - name: price_band_key
+        data_tests: [unique, not_null]
+      - name: transaction_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [sale, rent]
+      - name: band_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [numeric, negotiable, unknown]
+
+  - name: dim_area_band
+    description: Khoảng diện tích m²; cận dưới bao gồm, cận trên không bao gồm.
+    columns:
+      - name: area_band_key
+        data_tests: [unique, not_null]
+      - name: band_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [numeric, unknown]
+
+  - name: fact_property_listing
+    description: Một dòng cho mỗi nguồn + ID tin + crawl_run_id; lưu mọi lượt quan sát để phân tích lịch sử giá rao.
+    columns:
+      - name: listing_fact_key
+        data_tests: [unique, not_null]
+      - name: source_listing_id
+        data_tests: [not_null]
+      - name: crawl_run_id
+        data_tests: [not_null]
+      - name: source_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_source')", field: source_key}
+      - name: location_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_location')", field: location_key}
+      - name: property_type_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_property_type')", field: property_type_key}
+      - name: crawl_date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_date')", field: date_key}
+      - name: published_date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_date')", field: date_key}
+      - name: price_band_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_price_band')", field: price_band_key}
+      - name: area_band_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_area_band')", field: area_band_key}
+      - name: price_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [fixed, negotiable, unknown]
+      - name: transaction_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [sale, rent]
+      - name: source_file
+        data_tests: [not_null]
+      - name: source_record_index
+        data_tests: [not_null]
+      - name: scraped_at
+        data_tests: [not_null]
+
+  - name: quarantine_listing
+    description: Nguyên bản ghi không hợp lệ, lỗi chính và toàn bộ chi tiết lỗi; không dùng khóa ngoại bắt buộc.
+    columns:
+      - name: quarantine_key
+        data_tests: [unique, not_null]
+      - name: raw_payload
+        data_tests: [not_null]
+      - name: error_code
+        data_tests: [not_null]
+      - name: error_details
+        data_tests: [not_null]

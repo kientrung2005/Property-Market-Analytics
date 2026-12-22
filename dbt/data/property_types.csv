@@ -1,0 +1,8 @@
+property_type_key,property_type_code,property_type_name
+0,unknown,Chưa biết
+1,apartment,Căn hộ
+2,house,Nhà ở
+3,land,Đất
+4,room,Phòng trọ
+5,commercial,Bất động sản thương mại
+6,other,Khác

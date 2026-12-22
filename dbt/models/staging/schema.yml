@@ -1,0 +1,41 @@
+version: 2
+
+sources:
+  - name: raw
+    database: '{{ target.database }}'
+    schema: '{{ var("raw_schema") }}'
+    tables:
+      - name: raw_listings
+        identifier: '{{ var("raw_table") }}'
+        description: Một phần tử JSON từ S3 trên mỗi dòng; không phải toàn bộ mảng JSON trong một dòng.
+        columns:
+          - name: source_file
+            data_tests: [not_null]
+          - name: source_record_index
+            data_tests: [not_null]
+          - name: raw_payload
+            data_tests: [not_null]
+          - name: loaded_at
+            data_tests: [not_null]
+
+models:
+  - name: stg_listings
+    description: Đọc 17 trường raw, ép kiểu an toàn, phát hiện lỗi và đánh dấu bản sao; giữ nguyên raw_payload.
+    columns:
+      - name: error_details
+        description: Mảng JSON lỗi; mảng rỗng nghĩa là bản ghi đạt quy tắc kiểm tra.
+        data_tests: [not_null]
+      - name: duplicate_rank
+        data_tests: [not_null]
+  - name: stg_valid_listings
+    description: Bản ghi hợp lệ, bỏ bản sao giống hệt trong cùng lượt và giữ lịch sử giữa các lượt.
+    columns:
+      - name: listing_fact_key
+        data_tests: [unique, not_null]
+      - name: scraped_at
+        data_tests: [not_null]
+      - name: transaction_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [sale, rent]

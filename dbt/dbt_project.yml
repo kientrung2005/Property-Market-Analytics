@@ -1,0 +1,44 @@
+name: property_market_analytics
+version: '1.0.0'
+config-version: 2
+profile: property_market_analytics
+
+model-paths: [models]
+seed-paths: [data]
+clean-targets: [target, dbt_packages]
+
+vars:
+  raw_schema: raw
+  raw_table: raw_listings
+  date_start: '2020-01-01'
+  mapping_version: v1
+  band_version: v1
+  validation_version: v1
+
+models:
+  property_market_analytics:
+    staging:
+      +materialized: table
+    marts:
+      +materialized: table
+
+seeds:
+  property_market_analytics:
+    sources:
+      +column_types:
+        source_key: integer
+    property_types:
+      +column_types:
+        property_type_key: integer
+    price_bands:
+      +column_types:
+        price_band_key: integer
+        min_price_vnd: numeric(24,2)
+        max_price_vnd: numeric(24,2)
+        sort_order: integer
+    area_bands:
+      +column_types:
+        area_band_key: integer
+        min_area_sqm: numeric(18,2)
+        max_area_sqm: numeric(18,2)
+        sort_order: integer

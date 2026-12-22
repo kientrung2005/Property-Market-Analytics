@@ -1,0 +1,45 @@
+select
+    s.listing_fact_key,
+    ds.source_key,
+    s.source_listing_id,
+    s.crawl_run_id,
+    l.location_key,
+    p.property_type_key,
+    cd.date_key as crawl_date_key,
+    coalesce(pd.date_key, 0) as published_date_key,
+    pb.price_band_key,
+    ab.area_band_key,
+    s.transaction_type,
+    s.listing_url,
+    s.title,
+    s.description,
+    s.address_reported,
+    s.price_vnd,
+    s.price_type,
+    s.area_sqm,
+    s.bedrooms,
+    case when s.price_vnd is not null and s.area_sqm > 0
+        then s.price_vnd / s.area_sqm end as price_per_sqm_vnd,
+    s.scraped_at,
+    s.source_file,
+    s.source_record_index,
+    s.loaded_at
+from {{ ref('stg_valid_listings') }} s
+left join {{ ref('dim_source') }} ds on s.source_key = ds.source_key
+left join {{ ref('dim_property_type') }} p on s.property_type_code = p.property_type_code
+left join {{ ref('dim_location') }} l on s.location_key = l.location_key
+left join {{ ref('dim_date') }} cd on s.crawl_date = cd.full_date
+left join {{ ref('dim_date') }} pd on s.published_date = pd.full_date
+left join {{ ref('dim_price_band') }} pb
+    on s.transaction_type = pb.transaction_type
+    and (
+        (s.price_type = 'fixed' and pb.band_type = 'numeric'
+            and s.price_vnd >= pb.min_price_vnd
+            and (s.price_vnd < pb.max_price_vnd or pb.max_price_vnd is null))
+        or s.price_type = pb.band_type
+    )
+left join {{ ref('dim_area_band') }} ab
+    on (s.area_sqm is null and ab.band_type = 'unknown')
+    or (s.area_sqm is not null and ab.band_type = 'numeric'
+        and s.area_sqm >= ab.min_area_sqm
+        and (s.area_sqm < ab.max_area_sqm or ab.max_area_sqm is null))
