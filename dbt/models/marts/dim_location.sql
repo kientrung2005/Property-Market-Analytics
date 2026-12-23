@@ -4,7 +4,10 @@ with locations as (
         source_name,
         province_reported,
         district_reported,
-        ward_reported
+        ward_reported,
+        province_name,
+        district_name,
+        ward_name
     from {{ ref('stg_valid_listings') }}
 )
 select
@@ -14,14 +17,14 @@ select
     l.district_reported,
     l.ward_reported,
     null::text as province_code,
-    p.province_name,
+    l.province_name,
+    l.district_name,
     null::text as ward_code,
-    null::text as ward_name,
+    l.ward_name,
     case
-        when p.province_name is not null then 'province_only'
+        when l.province_name is not null then 'province_only'
         when l.province_reported is null and l.district_reported is null and l.ward_reported is null then 'unknown'
         else 'unmapped'
     end as mapping_status,
     '{{ var("mapping_version") }}'::text as mapping_version
 from locations l
-left join {{ ref('provinces') }} p on l.province_reported = p.province_name

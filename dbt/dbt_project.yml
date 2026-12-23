@@ -12,7 +12,7 @@ vars:
   raw_table: raw_listings
   date_start: '2020-01-01'
   mapping_version: v1
-  band_version: v1
+  band_version: v2
   validation_version: v1
 
 models:

@@ -3,24 +3,61 @@ version: 2
 sources:
   - name: raw
     database: '{{ target.database }}'
-    schema: '{{ var("raw_schema") }}'
+    schema: '{{ env_var("POSTGRES_RAW_SCHEMA", var("raw_schema")) }}'
     tables:
       - name: raw_listings
         identifier: '{{ var("raw_table") }}'
-        description: Một phần tử JSON từ S3 trên mỗi dòng; không phải toàn bộ mảng JSON trong một dòng.
+        description: Mỗi tin là một dòng với 17 cột riêng như Retail; các trường nguồn giữ dạng text, dbt xử lý kiểu dữ liệu.
         columns:
+          - name: source
+            data_type: text
+          - name: source_listing_id
+            data_type: text
+          - name: listing_url
+            data_type: text
+          - name: title
+            data_type: text
+          - name: description
+            data_type: text
+          - name: transaction_type
+            data_type: text
+          - name: property_type
+            data_type: text
+          - name: price
+            data_type: text
+            description: Giữ giá số hoặc Thỏa thuận từ nguồn; chưa đổi thành số tại bước nạp.
+          - name: area
+            data_type: text
+          - name: bedrooms
+            data_type: text
+          - name: province
+            data_type: text
+          - name: district
+            data_type: text
+          - name: ward
+            data_type: text
+          - name: address
+            data_type: text
+          - name: published_date
+            data_type: text
+          - name: scraped_at
+            data_type: text
+            description: Giữ nguyên timestamp ISO và múi giờ; staging chuyển sang timestamptz.
+          - name: crawl_run_id
+            data_type: text
           - name: source_file
+            data_type: text
             data_tests: [not_null]
           - name: source_record_index
-            data_tests: [not_null]
-          - name: raw_payload
+            data_type: bigint
             data_tests: [not_null]
           - name: loaded_at
+            data_type: timestamptz
             data_tests: [not_null]
 
 models:
   - name: stg_listings
-    description: Đọc 17 trường raw, ép kiểu an toàn, phát hiện lỗi và đánh dấu bản sao; giữ nguyên raw_payload.
+    description: Đọc 17 cột raw, ép kiểu an toàn, phát hiện lỗi và đánh dấu bản sao; ghép các cột nguồn thành JSON cho quarantine.
     columns:
       - name: error_details
         description: Mảng JSON lỗi; mảng rỗng nghĩa là bản ghi đạt quy tắc kiểm tra.

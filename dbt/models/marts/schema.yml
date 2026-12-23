@@ -18,7 +18,7 @@ models:
         data_tests: [unique, not_null]
 
   - name: dim_location
-    description: Giữ địa danh theo nguồn; hiện xác nhận tên tỉnh trong danh mục 34 tỉnh, chưa suy đoán mã hoặc tên xã chuẩn.
+    description: Tỉnh quy về danh mục 34 tỉnh; tên huyện/xã làm sạch theo nguồn, không tự suy ra xã mới hoặc mã địa giới.
     columns:
       - name: location_key
         data_tests: [unique, not_null]
@@ -28,6 +28,8 @@ models:
           - accepted_values:
               arguments:
                 values: [province_only, unmapped, unknown]
+      - name: ward_name
+        description: Tên xã/phường quan sát được đã làm sạch; có thể là tên cũ, chưa phải kết quả ánh xạ xã mới.
 
   - name: dim_date
     description: Lịch ngày; khóa 0 dành cho ngày đăng chưa biết. Tuần theo ISO và ngày cào theo giờ Việt Nam.
@@ -38,7 +40,12 @@ models:
         data_tests: [unique]
 
   - name: dim_price_band
-    description: Nhóm giá bán tổng và giá thuê tháng; thêm nhóm Thỏa thuận và Chưa biết cho mỗi loại giao dịch.
+    description: >-
+      Giá bán tổng và giá thuê tháng, tách Thỏa thuận và Chưa biết.
+      Sáu khoảng giá số cho mỗi loại giao dịch. Mốc v2 dựa trên phân bố 243230 bản ghi từ ba nguồn ngày 2026-12-21;
+      trung vị giá số dương là 4.4 tỷ bán và 8 triệu/tháng thuê.
+      Cận dưới bao gồm, cận trên không bao gồm. Nhóm giá không xác nhận giá trị hợp lý;
+      giá cực đoan chưa xác minh vẫn thuộc khoảng tương ứng. Giữ mốc cố định giữa các lần cào.
     columns:
       - name: price_band_key
         data_tests: [unique, not_null]
@@ -54,7 +61,12 @@ models:
                 values: [numeric, negotiable, unknown]
 
   - name: dim_area_band
-    description: Khoảng diện tích m²; cận dưới bao gồm, cận trên không bao gồm.
+    description: >-
+      Khoảng diện tích m² dùng chung các loại bất động sản; phân tích cùng dim_property_type.
+      Mốc v2 dựa trên 240012 giá trị diện tích dương trong dữ liệu ngày 2026-12-21:
+      trung vị 62 m², phân vị 90 là 200 m², phân vị 99 là 1680 m².
+      Sáu khoảng, từ dưới 30 đến từ 200 m²; giữ các khoảng giữa quanh vùng tập trung nhiều tin.
+      Cận dưới bao gồm, cận trên không bao gồm. Nhóm diện tích không xác nhận giá trị hợp lý.
     columns:
       - name: area_band_key
         data_tests: [unique, not_null]
@@ -71,6 +83,16 @@ models:
         data_tests: [unique, not_null]
       - name: source_listing_id
         data_tests: [not_null]
+      - name: bedrooms_source
+        description: >-
+          Ưu tiên trường nguồn; chỉ bù từ tiêu đề/mô tả khi số phòng nêu rõ và không mâu thuẫn.
+          Không suy số phòng ngủ cho đất và bất động sản thương mại.
+          Các dạng khoảng số, PN+1, số tối thiểu hoặc số phòng mỗi tầng/căn được đánh dấu ambiguous.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [source, title, description, ambiguous, unknown]
       - name: crawl_run_id
         data_tests: [not_null]
       - name: source_key

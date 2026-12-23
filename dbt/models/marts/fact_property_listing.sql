@@ -14,10 +14,12 @@ select
     s.title,
     s.description,
     s.address_reported,
+    s.address_clean,
     s.price_vnd,
     s.price_type,
     s.area_sqm,
     s.bedrooms,
+    s.bedrooms_source,
     case when s.price_vnd is not null and s.area_sqm > 0
         then s.price_vnd / s.area_sqm end as price_per_sqm_vnd,
     s.scraped_at,

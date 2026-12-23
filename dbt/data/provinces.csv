@@ -1,35 +1,35 @@
-province_name
-Hà Nội
-Cao Bằng
-Tuyên Quang
-Điện Biên
-Lai Châu
-Sơn La
-Lào Cai
-Thái Nguyên
-Lạng Sơn
-Quảng Ninh
-Bắc Ninh
-Phú Thọ
-Hải Phòng
-Hưng Yên
-Ninh Bình
-Thanh Hóa
-Nghệ An
-Hà Tĩnh
-Quảng Trị
-Huế
-Đà Nẵng
-Quảng Ngãi
-Gia Lai
-Khánh Hòa
-Đắk Lắk
-Lâm Đồng
-Đồng Nai
-Hồ Chí Minh
-Tây Ninh
-Đồng Tháp
-Vĩnh Long
-An Giang
-Cần Thơ
-Cà Mau
+province_name,alias_keys
+Hà Nội,hanoi
+Cao Bằng,caobang
+Tuyên Quang,hagiang|tuyenquang
+Điện Biên,dienbien
+Lai Châu,laichau
+Sơn La,sonla
+Lào Cai,laocai|yenbai
+Thái Nguyên,backan|thainguyen
+Lạng Sơn,langson
+Quảng Ninh,quangninh
+Bắc Ninh,bacgiang|bacninh
+Phú Thọ,hoabinh|phutho|vinhphuc
+Hải Phòng,haiduong|haiphong
+Hưng Yên,hungyen|thaibinh
+Ninh Bình,hanam|namdinh|ninhbinh
+Thanh Hóa,thanhhoa
+Nghệ An,nghean
+Hà Tĩnh,hatinh
+Quảng Trị,quangbinh|quangtri
+Huế,hue|thuathienhue
+Đà Nẵng,danang|quangnam
+Quảng Ngãi,kontum|quangngai
+Gia Lai,binhdinh|gialai
+Khánh Hòa,khanhhoa|ninhthuan
+Đắk Lắk,daklak|phuyen
+Lâm Đồng,binhthuan|daknong|lamdong
+Đồng Nai,binhphuoc|dongnai
+Hồ Chí Minh,bariavungtau|binhduong|hcm|hochiminh|saigon
+Tây Ninh,longan|tayninh
+Đồng Tháp,dongthap|tiengiang
+Vĩnh Long,bentre|travinh|vinhlong
+An Giang,angiang|kiengiang
+Cần Thơ,cantho|haugiang|soctrang
+Cà Mau,baclieu|camau

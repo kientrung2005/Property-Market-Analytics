@@ -7,3 +7,10 @@ area_band_key,band_code,band_name,band_type,min_area_sqm,max_area_sqm,sort_order
 5,120_200,Từ 120 đến dưới 200 m²,numeric,120,200,5,v1
 6,200_500,Từ 200 đến dưới 500 m²,numeric,200,500,6,v1
 7,from_500,Từ 500 m²,numeric,500,,7,v1
+100,unknown,Chưa biết diện tích,unknown,,,99,v2
+101,under_30,Dưới 30 m²,numeric,0,30,1,v2
+103,30_50,Từ 30 đến dưới 50 m²,numeric,30,50,2,v2
+104,50_80,Từ 50 đến dưới 80 m²,numeric,50,80,3,v2
+105,80_120,Từ 80 đến dưới 120 m²,numeric,80,120,4,v2
+106,120_200,Từ 120 đến dưới 200 m²,numeric,120,200,5,v2
+107,from_200,Từ 200 m²,numeric,200,,6,v2

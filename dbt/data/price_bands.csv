@@ -13,3 +13,19 @@ price_band_key,transaction_type,band_code,band_name,band_type,min_price_vnd,max_
 104,rent,10m_20m,Từ 10 đến dưới 20 triệu/tháng,numeric,10000000,20000000,month,4,v1
 105,rent,from_20m,Từ 20 triệu/tháng,numeric,20000000,,month,5,v1
 106,rent,negotiable,Thỏa thuận,negotiable,,,month,98,v1
+200,sale,unknown,Chưa biết giá,unknown,,,total,99,v2
+201,sale,under_1b,Dưới 1 tỷ,numeric,0,1000000000,total,1,v2
+202,sale,1b_3b,Từ 1 đến dưới 3 tỷ,numeric,1000000000,3000000000,total,2,v2
+204,sale,3b_5b,Từ 3 đến dưới 5 tỷ,numeric,3000000000,5000000000,total,3,v2
+205,sale,5b_10b,Từ 5 đến dưới 10 tỷ,numeric,5000000000,10000000000,total,4,v2
+207,sale,10b_20b,Từ 10 đến dưới 20 tỷ,numeric,10000000000,20000000000,total,5,v2
+208,sale,from_20b,Từ 20 tỷ,numeric,20000000000,,total,6,v2
+210,sale,negotiable,Thỏa thuận,negotiable,,,total,98,v2
+300,rent,unknown,Chưa biết giá,unknown,,,month,99,v2
+301,rent,under_3m,Dưới 3 triệu/tháng,numeric,0,3000000,month,1,v2
+302,rent,3m_5m,Từ 3 đến dưới 5 triệu/tháng,numeric,3000000,5000000,month,2,v2
+303,rent,5m_10m,Từ 5 đến dưới 10 triệu/tháng,numeric,5000000,10000000,month,3,v2
+305,rent,10m_20m,Từ 10 đến dưới 20 triệu/tháng,numeric,10000000,20000000,month,4,v2
+307,rent,20m_50m,Từ 20 đến dưới 50 triệu/tháng,numeric,20000000,50000000,month,5,v2
+308,rent,from_50m,Từ 50 triệu/tháng,numeric,50000000,,month,6,v2
+310,rent,negotiable,Thỏa thuận,negotiable,,,month,98,v2

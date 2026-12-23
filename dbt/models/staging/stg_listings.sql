@@ -36,64 +36,174 @@
             RETURN NULL;
         END;
         $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.bedroom_candidates(value text)
+        RETURNS integer[] LANGUAGE plpgsql IMMUTABLE AS $fn$
+        DECLARE
+            content text;
+            matches text[];
+            candidates integer[] := ARRAY[]::integer[];
+        BEGIN
+            IF value IS NULL THEN RETURN candidates; END IF;
+            content := lower(regexp_replace(replace(replace(value, '&nbsp;', ' '), chr(160), ' '), '<[^>]*>', ' ', 'g'));
+            IF content ~ '(^|[^[:alnum:]])[0-9]+[[:space:]]*([-–—/+]|đến|tới|hoặc|hay|or)[[:space:]]*[0-9]+[[:space:]]*(pn\M|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)'
+                OR content ~ '(^|[^[:alnum:]])[0-9]+[.,][[:space:]]*[0-9]+[[:space:]]*(pn\M|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)'
+                OR content ~ '(pn|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)[[:space:]]*[:=]?[[:space:]]*[0-9]+[[:space:]]*([-–—/+]|đến|tới|hoặc|hay|or)[[:space:]]*[0-9]+'
+                OR content ~ '(pn|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)[[:space:]]*[:=][[:space:]]*[0-9]+[.,][[:space:]]*[0-9]+'
+                OR content ~ '[0-9]+[[:space:]]*(pn\M|phòng[[:space:]]*ngủ\M|phong[[:space:]]*ngu\M|bedrooms?\M)[[:space:]]*[+][[:space:]]*[0-9]+\M'
+                OR content ~ '\m(từ|tu|ít nhất|it nhat|tối thiểu|toi thieu|hơn|hon|trên|tren)[[:space:]]+[0-9]+[[:space:]]*(pn\M|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)'
+                OR content ~ '[0-9]+[[:space:]]*(pn\M|phòng[[:space:]]*ngủ\M|phong[[:space:]]*ngu\M|bedrooms?\M)[[:space:]]*(trở lên|tro len|trở xuống|tro xuong|/[[:space:]]*(tầng|tang|căn|can)\M)'
+                OR content ~ '\m(mỗi|moi)[[:space:]]+(tầng|tang|căn|can)[[:space:]]+(có[[:space:]]+|co[[:space:]]+|gồm[[:space:]]+|gom[[:space:]]+)?[0-9]+[[:space:]]*(pn\M|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)'
+            THEN RETURN NULL; END IF;
+            FOR matches IN SELECT regexp_matches(content,
+                '(^|[^[:alnum:]+/.-])([0-9]{1,3})[[:space:]]*(pn|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)(?=[^[:alnum:]]|$)', 'g')
+            LOOP candidates := array_append(candidates, matches[2]::integer); END LOOP;
+            FOR matches IN SELECT regexp_matches(content,
+                '(^|[^[:alnum:]])(pn|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)([[:space:]]*[:=][[:space:]]*)([0-9]{1,3})(?=[^[:alnum:]+/-]|$)', 'g')
+            LOOP candidates := array_append(candidates, matches[4]::integer); END LOOP;
+            RETURN ARRAY(SELECT DISTINCT n FROM unnest(candidates) AS n ORDER BY n);
+        END;
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.geo_key(value text)
+        RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $fn$
+            SELECT regexp_replace(regexp_replace(
+                replace(translate(normalize(lower(btrim(value)), NFD),
+                    U&'\0300\0301\0303\0309\0323\0302\0306\031B', ''), 'đ', 'd'),
+                '^(tinh|thanh pho|tp)[.]?[[:space:]]*', ''), '[^a-z0-9]', '', 'g');
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.clean_admin(value text, kind text)
+        RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS $fn$
+        DECLARE content text := nullif(btrim(regexp_replace(replace(value, chr(160), ' '), '[[:space:]]+', ' ', 'g')), '');
+        BEGIN
+            IF kind = 'ward' THEN
+                content := regexp_replace(content, '^(phường[[:space:]]+|p[.][[:space:]]*|p[[:space:]]+)', 'Phường ', 'i');
+                content := regexp_replace(content, '^(xã[[:space:]]+|x[.][[:space:]]*|x[[:space:]]+)', 'Xã ', 'i');
+                content := regexp_replace(content, '^(thị trấn[[:space:]]+|tt[.][[:space:]]*)', 'Thị trấn ', 'i');
+                content := regexp_replace(content, '^đặc khu[[:space:]]+', 'Đặc khu ', 'i');
+            ELSIF kind = 'district' THEN
+                content := regexp_replace(content, '^(quận[[:space:]]+|q[.][[:space:]]*|q[[:space:]]+)', 'Quận ', 'i');
+                content := regexp_replace(content, '^(huyện[[:space:]]+|h[.][[:space:]]*|h[[:space:]]+)', 'Huyện ', 'i');
+                content := regexp_replace(content, '^(thị xã[[:space:]]+|tx[.][[:space:]]*)', 'Thị xã ', 'i');
+                content := regexp_replace(content, '^(thành phố[[:space:]]+|tp[.][[:space:]]*|tp[[:space:]]+)', 'Thành phố ', 'i');
+            END IF;
+            RETURN content;
+        END;
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.address_admin(value text, kind text)
+        RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS $fn$
+        DECLARE candidates text[];
+        BEGIN
+            SELECT array_agg(DISTINCT {{ adapter.quote(target.schema) }}.clean_admin(btrim(part), kind))
+            INTO candidates
+            FROM regexp_split_to_table(value, E'[,;\n\r]+') AS part
+            WHERE (kind = 'ward' AND btrim(part) ~* '^(phường[[:space:]]+|xã[[:space:]]+|thị trấn[[:space:]]+|đặc khu[[:space:]]+|p[.]|p[[:space:]]+|x[.]|x[[:space:]]+|tt[.])')
+               OR (kind = 'district' AND btrim(part) ~* '^(quận[[:space:]]+|huyện[[:space:]]+|thị xã[[:space:]]+|q[.]|q[[:space:]]+|h[.]|h[[:space:]]+|tx[.])');
+            RETURN CASE WHEN cardinality(candidates) = 1 THEN candidates[1] END;
+        END;
+        $fn$;
 {% endset %}
 {{ config(pre_hook=cast_functions) }}
 
-with extracted as (
+with province_aliases as (
+    select province_name, unnest(string_to_array(alias_keys, '|')) as alias_key
+    from {{ ref('provinces') }}
+), extracted as (
     select
-        source_file,
-        source_record_index,
-        raw_payload,
-        loaded_at,
-        lower(nullif(btrim(raw_payload ->> 'source'), '')) as source_name,
-        nullif(btrim(raw_payload ->> 'source_listing_id'), '') as source_listing_id,
-        nullif(btrim(raw_payload ->> 'listing_url'), '') as listing_url,
-        nullif(btrim(raw_payload ->> 'title'), '') as title,
-        nullif(btrim(raw_payload ->> 'description'), '') as description,
-        lower(nullif(btrim(raw_payload ->> 'transaction_type'), '')) as transaction_type,
-        coalesce(lower(nullif(btrim(raw_payload ->> 'property_type'), '')), 'unknown') as property_type_code,
-        nullif(btrim(raw_payload ->> 'price'), '') as price_reported,
-        nullif(btrim(raw_payload ->> 'area'), '') as area_reported,
-        nullif(btrim(raw_payload ->> 'bedrooms'), '') as bedrooms_reported,
-        nullif(btrim(raw_payload ->> 'province'), '') as province_reported,
-        nullif(btrim(raw_payload ->> 'district'), '') as district_reported,
-        nullif(btrim(raw_payload ->> 'ward'), '') as ward_reported,
-        nullif(btrim(raw_payload ->> 'address'), '') as address_reported,
-        nullif(btrim(raw_payload ->> 'published_date'), '') as published_date_reported,
-        nullif(btrim(raw_payload ->> 'scraped_at'), '') as scraped_at_reported,
-        nullif(btrim(raw_payload ->> 'crawl_run_id'), '') as crawl_run_id
-    from {{ source('raw', 'raw_listings') }}
+        r.source_file,
+        r.source_record_index,
+        to_jsonb(r) - array['id', 'source_file', 'source_record_index', 'loaded_at']::text[] as raw_payload,
+        r.loaded_at,
+        lower(nullif(btrim(r.source::text), '')) as source_name,
+        nullif(btrim(r.source_listing_id::text), '') as source_listing_id,
+        nullif(btrim(r.listing_url::text), '') as listing_url,
+        nullif(btrim(r.title::text), '') as title,
+        nullif(btrim(r.description::text), '') as description,
+        lower(nullif(btrim(r.transaction_type::text), '')) as transaction_type,
+        coalesce(lower(nullif(btrim(r.property_type::text), '')), 'unknown') as property_type_code,
+        nullif(btrim(r.price::text), '') as price_reported,
+        nullif(btrim(r.area::text), '') as area_reported,
+        nullif(btrim(r.bedrooms::text), '') as bedrooms_reported,
+        nullif(btrim(r.province::text), '') as province_reported,
+        nullif(btrim(r.district::text), '') as district_reported,
+        nullif(btrim(r.ward::text), '') as ward_reported,
+        nullif(btrim(r.address::text), '') as address_reported,
+        nullif(btrim(r.published_date::text), '') as published_date_reported,
+        nullif(btrim(r.scraped_at::text), '') as scraped_at_reported,
+        nullif(btrim(r.crawl_run_id::text), '') as crawl_run_id
+    from {{ source('raw', 'raw_listings') }} r
 ), typed as (
     select
         e.*,
         s.source_key,
         {{ adapter.quote(target.schema) }}.try_numeric(price_reported) as price_value,
         {{ adapter.quote(target.schema) }}.try_numeric(area_reported) as area_value,
-        {{ adapter.quote(target.schema) }}.try_numeric(bedrooms_reported) as bedrooms_value,
+        {{ adapter.quote(target.schema) }}.try_numeric(bedrooms_reported) as bedrooms_reported_value,
         {{ adapter.quote(target.schema) }}.try_date(published_date_reported) as published_date,
         {{ adapter.quote(target.schema) }}.try_timestamp(scraped_at_reported) as scraped_at,
         case
             when price_reported is null then 'unknown'
-            when lower(price_reported) in ('thỏa thuận', 'thoả thuận') then 'negotiable'
+            when lower(btrim(regexp_replace(replace(price_reported, chr(160), ' '), '[[:space:]]+', ' ', 'g'))) in ('thỏa thuận', 'thoả thuận') then 'negotiable'
             else 'fixed'
         end as price_type
     from extracted e
     left join {{ ref('sources') }} s on e.source_name = s.source_name
+), hints as (
+    select
+        t.*,
+        case when bedrooms_reported is null and property_type_code not in ('land', 'commercial')
+            then {{ adapter.quote(target.schema) }}.bedroom_candidates(title) else array[]::integer[] end as title_bedrooms,
+        case when bedrooms_reported is null and property_type_code not in ('land', 'commercial')
+            then {{ adapter.quote(target.schema) }}.bedroom_candidates(description) else array[]::integer[] end as description_bedrooms,
+        coalesce(p.province_name, ap.province_name) as province_name,
+        {{ adapter.quote(target.schema) }}.clean_admin(coalesce(district_reported,
+            case when ward_reported is null then {{ adapter.quote(target.schema) }}.address_admin(address_reported, 'district') end), 'district') as district_name,
+        {{ adapter.quote(target.schema) }}.clean_admin(coalesce(ward_reported,
+            {{ adapter.quote(target.schema) }}.address_admin(address_reported, 'ward')), 'ward') as ward_name,
+        nullif(btrim(regexp_replace(regexp_replace(replace(address_reported, chr(160), ' '),
+            '[[:space:]]+', ' ', 'g'), '[[:space:]]*,[[:space:]]*', ', ', 'g'), ' ,'), '') as address_clean
+    from typed t
+    left join province_aliases p on {{ adapter.quote(target.schema) }}.geo_key(province_reported) = p.alias_key
+    left join province_aliases ap on p.province_name is null
+        and {{ adapter.quote(target.schema) }}.geo_key(
+            regexp_replace(substring(btrim(address_reported, ' ,') from E'[^,;\n\r]+$'),
+                '[[:space:]]*\((cũ|mới)\)[[:space:]]*$', '', 'i')
+        ) = ap.alias_key
+), enriched as (
+    select
+        h.*,
+        case
+            when bedrooms_reported is not null then bedrooms_reported_value
+            when title_bedrooms is null or description_bedrooms is null then null
+            when cardinality(c.candidates) = 1 then c.candidates[1]
+        end as bedrooms_value,
+        case
+            when bedrooms_reported is not null then 'source'
+            when title_bedrooms is null or description_bedrooms is null or cardinality(c.candidates) > 1 then 'ambiguous'
+            when cardinality(title_bedrooms) = 1 then 'title'
+            when cardinality(description_bedrooms) = 1 then 'description'
+            else 'unknown'
+        end as bedrooms_source
+    from hints h
+    left join lateral (
+        select array_agg(distinct n) as candidates
+        from unnest(h.title_bedrooms || h.description_bedrooms) as n
+    ) c on true
 ), evaluated as (
     select
         t.*,
         md5(jsonb_build_array(source_key, source_listing_id, crawl_run_id)::text) as listing_fact_key,
         md5(jsonb_build_array(source_name, province_reported, district_reported, ward_reported,
+            province_name, district_name, ward_name,
             '{{ var("mapping_version") }}')::text) as location_key,
         md5(raw_payload::text) as payload_key,
         jsonb_path_query_array(
             jsonb_build_array(
-                case when jsonb_typeof(raw_payload) <> 'object' then
-                    jsonb_build_object('field', 'raw_payload', 'code', 'INVALID_RECORD', 'message', 'Expected a JSON object') end,
                 case when source_key is null then
                     jsonb_build_object('field', 'source', 'code', 'INVALID_SOURCE', 'message', 'Missing or unsupported source') end,
-                case when source_listing_id is null or length(source_listing_id) > 100
-                    or jsonb_typeof(raw_payload -> 'source_listing_id') not in ('string', 'number') then
+                case when source_listing_id is null or length(source_listing_id) > 100 then
                     jsonb_build_object('field', 'source_listing_id', 'code', 'INVALID_LISTING_ID', 'message', 'Expected a nonempty listing ID of at most 100 characters') end,
                 case when transaction_type is null or transaction_type not in ('sale', 'rent') then
                     jsonb_build_object('field', 'transaction_type', 'code', 'INVALID_TRANSACTION', 'message', 'Expected sale or rent') end,
@@ -122,7 +232,7 @@ with extracted as (
                     jsonb_build_object('field', 'bedrooms', 'code', 'INVALID_BEDROOMS', 'message', 'Expected a nonnegative integer or null') end
             ), '$[*] ? (@ != null)'
         ) as error_details
-    from typed t
+    from enriched t
 ), conflicting_keys as (
     select listing_fact_key
     from evaluated
@@ -156,10 +266,15 @@ select
     price_value,
     area_value,
     bedrooms_value,
+    bedrooms_source,
     province_reported,
     district_reported,
     ward_reported,
+    province_name,
+    district_name,
+    ward_name,
     address_reported,
+    address_clean,
     published_date,
     scraped_at,
     (scraped_at at time zone 'Asia/Ho_Chi_Minh')::date as crawl_date,
