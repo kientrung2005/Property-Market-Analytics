@@ -123,7 +123,10 @@ models:
     description: Đọc cột raw, ép kiểu an toàn, phát hiện lỗi và đánh dấu bản sao; ghép các cột nguồn thành JSON cho quarantine.
     columns:
       - name: error_details
-        description: Mảng JSON lỗi; mảng rỗng nghĩa là bản ghi đạt quy tắc kiểm tra.
+        description: >-
+          Mảng JSON lỗi; mảng rỗng nghĩa là bản ghi đạt quy tắc kiểm tra.
+          UNCONFIRMED_PRICE và UNCONFIRMED_AREA giữ các giá trị cực trị chưa đủ bằng chứng
+          xác minh trong quarantine, không tự kết luận chúng sai hoặc đưa vào fact.
         data_tests: [not_null]
       - name: duplicate_rank
         data_tests: [not_null]

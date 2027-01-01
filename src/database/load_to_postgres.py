@@ -62,6 +62,10 @@ class ListingLoader:
                 "Incomplete crawl %s: completed groups=%s; incomplete groups=%s. Continuing with available data.",
                 uri, ",".join(sorted(completed)) or "none", ",".join(sorted(requested - completed)),
             )
+        if metadata.get("crawl-skipped"):
+            logging.warning("Unreadable listing entries recorded in %s: %s.", uri, metadata["crawl-skipped"])
+        if metadata.get("crawl-skipped-pages"):
+            logging.warning("Skipped listing pages recorded in %s: %s.", uri, metadata["crawl-skipped-pages"])
         with PostgresConnect(self.settings) as db:
             db.cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (uri,))
             if not reload:
@@ -102,6 +106,7 @@ class ListingLoader:
     def run(self, sources: tuple[str, ...] = SOURCES, *, crawl_date: date | None = None, reload: bool = False) -> int:
         self.has_crawl_warnings = False
         loaded_files = skipped_files = incomplete_files = loaded_rows = found = 0
+        files_with_skips = 0
         failed = []
         missing_prefixes = []
         for source in sources:
@@ -120,6 +125,8 @@ class ListingLoader:
                 source_files += 1
                 if metadata.get("crawl-status") == "incomplete":
                     incomplete_files += 1
+                if metadata.get("crawl-skipped") or metadata.get("crawl-skipped-pages"):
+                    files_with_skips += 1
                 if count is None:
                     skipped_files += 1
                 else:
@@ -130,16 +137,18 @@ class ListingLoader:
                 logging.warning("No usable crawl files available under %s.", prefix)
         if not found:
             raise ValueError("No source JSON files found. Check S3_BUCKET and source/date filters.")
-        self.has_crawl_warnings = bool(incomplete_files or missing_prefixes)
-        logging.info("Load summary: %s files loaded, %s already loaded, %s incomplete crawls used, %s failed, %s missing source prefixes, %s rows loaded.",
-                     loaded_files, skipped_files, incomplete_files, len(failed), len(missing_prefixes), f"{loaded_rows:,}")
+        self.has_crawl_warnings = bool(incomplete_files or files_with_skips or missing_prefixes)
+        logging.info("Load summary: %s files loaded, %s already loaded, %s incomplete crawls used, %s files with skipped entries/pages, %s failed, %s missing source prefixes, %s rows loaded.",
+                     loaded_files, skipped_files, incomplete_files, files_with_skips, len(failed), len(missing_prefixes), f"{loaded_rows:,}")
         if failed:
             raise ValueError(f"{len(failed)} file(s) failed to load. Fix the errors and rerun; successful files will be skipped.")
         if not (loaded_files or skipped_files):
             raise ValueError("No usable source JSON files were loaded or already available.")
-        if self.has_crawl_warnings:
+        if incomplete_files or missing_prefixes:
             logging.warning(
                 "Continuing ELT with incomplete crawl coverage. Use available records, but do not treat "
                 "missing groups as zero listings or compare this run as a complete market snapshot."
             )
+        elif files_with_skips:
+            logging.warning("Continuing ELT with completed crawls that skipped unreadable entries or listing pages. Review the warnings above.")
         return loaded_rows

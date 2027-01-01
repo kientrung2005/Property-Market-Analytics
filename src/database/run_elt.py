@@ -13,10 +13,12 @@ if not __package__:
 
 import psycopg2
 from botocore.exceptions import BotoCoreError, ClientError
+from psycopg2 import sql
 
-from configs.settings import PROJECT_ROOT, load_settings
+from configs.settings import PROJECT_ROOT, Settings, load_settings
 from src.database.create_tables import create_tables
 from src.database.load_to_postgres import SOURCES, ListingLoader
+from src.database.postgresql_connect import PostgresConnect
 from src.storage.s3_client import S3Client
 
 
@@ -27,6 +29,30 @@ def find_dbt() -> str:
     if command := shutil.which("dbt"):
         return command
     raise ValueError("Install the project dependencies first: python -m pip install -r requirements.txt")
+
+
+def report_transform_results(settings: Settings, crawl_date: date | None = None) -> bool:
+    schema = sql.Identifier(settings.postgres_schema)
+    statement = sql.SQL("""
+        SELECT source_name, transaction_type,
+            count(*) FILTER (WHERE jsonb_array_length(error_details) = 0 AND duplicate_rank = 1),
+            count(*) FILTER (WHERE jsonb_array_length(error_details) > 0),
+            count(*) FILTER (WHERE price_value IS DISTINCT FROM {schema}.try_numeric(raw_payload ->> 'price')),
+            count(*) FILTER (WHERE area_value IS DISTINCT FROM {schema}.try_numeric(raw_payload ->> 'area'))
+        FROM {schema}.stg_listings
+        WHERE (%s::date IS NULL OR crawl_date = %s::date)
+        GROUP BY source_name, transaction_type ORDER BY source_name, transaction_type
+    """).format(schema=schema)
+    has_quarantine = False
+    with PostgresConnect(settings) as db:
+        db.cursor.execute(statement, (crawl_date, crawl_date))
+        for source, transaction, valid, quarantined, prices, areas in db.cursor.fetchall():
+            logging.info("Transform %s %s: %s valid rows, %s quarantined rows, %s prices corrected, %s areas corrected.",
+                         source, transaction, valid, quarantined, prices, areas)
+            has_quarantine = has_quarantine or quarantined > 0
+    if has_quarantine:
+        logging.warning("Review quarantine_listing before using excluded records. The original raw records are retained.")
+    return has_quarantine
 
 
 def main() -> int:
@@ -41,6 +67,7 @@ def main() -> int:
         parser.error("--batch-size must be positive.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     started = perf_counter()
+    quality_warnings = False
     try:
         settings = load_settings()
         if not settings.s3_bucket:
@@ -59,14 +86,15 @@ def main() -> int:
                 [dbt, "build", "--project-dir", str(PROJECT_ROOT / "dbt"), "--profiles-dir", str(PROJECT_ROOT / "dbt")],
                 cwd=PROJECT_ROOT / "dbt", env=environment, check=True,
             )
+            quality_warnings = report_transform_results(settings, args.date)
     except KeyboardInterrupt:
         logging.warning("ELT interrupted. The current uncommitted file is rolled back; committed files can be resumed.")
         return 130
     except (ValueError, psycopg2.Error, BotoCoreError, ClientError, OSError, subprocess.CalledProcessError) as error:
         logging.error("ELT failed: %s", error)
         return 1
-    if loader.has_crawl_warnings:
-        logging.warning("ELT completed in %.1f seconds with incomplete crawl coverage. Review the warnings above.", perf_counter() - started)
+    if loader.has_crawl_warnings or quality_warnings:
+        logging.warning("ELT completed in %.1f seconds with warnings. Review the warnings above.", perf_counter() - started)
     else:
         logging.info("ELT completed in %.1f seconds.", perf_counter() - started)
     return 0

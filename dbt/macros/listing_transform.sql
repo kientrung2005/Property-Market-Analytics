@@ -15,6 +15,155 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
         END;
         $fn$;
 
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.display_number(value text, grouped boolean)
+        RETURNS numeric LANGUAGE plpgsql IMMUTABLE STRICT AS $fn$
+        DECLARE content text := value;
+        BEGIN
+            IF content ~ '[.]' AND content ~ ',' THEN
+                IF content ~ '^[0-9]{1,3}([.][0-9]{3})+,[0-9]+$' THEN
+                    content := replace(replace(content, '.', ''), ',', '.');
+                ELSIF content ~ '^[0-9]{1,3}(,[0-9]{3})+[.][0-9]+$' THEN
+                    content := replace(content, ',', '');
+                ELSE RETURN NULL; END IF;
+            ELSIF (grouped OR regexp_count(content, '[.,]') > 1)
+                AND content ~ '^([0-9]{1,3}([.][0-9]{3})+|[0-9]{1,3}(,[0-9]{3})+)$' THEN
+                content := regexp_replace(content, '[.,]', '', 'g');
+            ELSE content := replace(content, ',', '.'); END IF;
+            RETURN {{ adapter.quote(target.schema) }}.try_numeric(content);
+        END;
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.area_evidence(value text)
+        RETURNS numeric[] LANGUAGE plpgsql IMMUTABLE AS $fn$
+        DECLARE
+            content text; remaining text; prefix text; matches text[]; amount numeric;
+            position integer; consumed integer := 0; candidates numeric[] := ARRAY[]::numeric[];
+        BEGIN
+            IF value IS NULL THEN RETURN candidates; END IF;
+            content := lower(regexp_replace(replace(replace(normalize(value, NFC), '&nbsp;', ' '), chr(160), ' '), '<[^>]*>', ' ', 'g'));
+            IF content ~ '[0-9]+([.,][0-9]+)*[[:space:]]*(m[[:space:]]*(²|2)|mét[[:space:]]+vuông|ha|hecta)?[[:space:]]*([-–—/]|đến|tới|hoặc)[[:space:]]*[0-9]+([.,][0-9]+)*[[:space:]]*(m[[:space:]]*(²|2)|mét[[:space:]]+vuông|ha|hecta)(?=[^[:alpha:]0-9]|$)'
+            THEN RETURN NULL; END IF;
+            content := regexp_replace(content,
+                '[0-9]+([.,][0-9]+)*[[:blank:]]*m?[[:blank:]]*[x×*][[:blank:]]*[0-9]+([.,][0-9]+)*[[:blank:]]*m[[:blank:]]*(²|2|\^[[:blank:]]*2)?(?=[^[:alpha:]0-9]|$)', ' ', 'g');
+            remaining := content;
+            LOOP
+                matches := regexp_match(remaining,
+                    '((^|[^[:alnum:].,/×*-])([0-9]+(?:[.,][0-9]+)*)[[:space:]]*(m[[:space:]]*(?:²|2|\^[[:space:]]*2)|mét[[:space:]]+vuông|hecta(?:re)?|héc[[:space:]-]*ta|ha))(?=[^[:alpha:]0-9]|$)');
+                EXIT WHEN matches IS NULL;
+                position := strpos(remaining, matches[1]);
+                prefix := left(content, consumed + position - 1 + length(matches[2]));
+                consumed := consumed + position - 1 + length(matches[1]);
+                remaining := substring(content from consumed + 1);
+                IF prefix ~ '(gần[[:space:]]+[[:alpha:]]|cách|đối diện|công viên|hồ bơi|tiện ích)[^,;.!?\n]{0,50}$' THEN CONTINUE; END IF;
+                amount := {{ adapter.quote(target.schema) }}.display_number(matches[3], matches[4] ~ '^(m|mét)');
+                IF amount > 0 THEN
+                    IF matches[4] ~ '^(ha|hecta|héc)' THEN amount := amount * 10000; END IF;
+                    candidates := array_append(candidates, amount);
+                END IF;
+            END LOOP;
+            RETURN ARRAY(SELECT DISTINCT n FROM unnest(candidates) AS n ORDER BY n);
+        END;
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.price_evidence(value text, transaction text, labelled boolean)
+        RETURNS numeric[] LANGUAGE plpgsql IMMUTABLE AS $fn$
+        DECLARE
+            content text; remaining text; matches text[]; prefix text; suffix text;
+            position integer; consumed integer := 0; amount numeric; multiplier numeric;
+            candidates numeric[] := ARRAY[]::numeric[]; extra text[]; extra_amount numeric;
+        BEGIN
+            IF value IS NULL THEN RETURN candidates; END IF;
+            content := lower(regexp_replace(replace(replace(normalize(value, NFC), '&nbsp;', ' '), chr(160), ' '), '<[^>]*>', ' ', 'g'));
+            content := regexp_replace(content, '([0-9])[[:space:]]*(tỷ|tỉ|ty)[[:space:]]*[đd](ồng)?(?=[^[:alnum:]]|$)', '\1 tỷ', 'g');
+            content := regexp_replace(content, '([0-9])[[:space:]]*(tỉ|ty)(?=[^[:alpha:]]|$)', '\1 tỷ', 'g');
+            content := regexp_replace(content, '([0-9])[[:space:]]*tr(?=[^[:alpha:]]|$)', '\1 triệu', 'g');
+            content := regexp_replace(content, '\m(tỷ|tỉ|triệu|nghìn|ngàn)[[:space:]]*đ(ồng)?(?=[^[:alnum:]]|$)', '\1', 'g');
+            content := regexp_replace(content, '([^0-9]),([0-9])', '\1, \2', 'g');
+            content := regexp_replace(content,
+                '(^|[^[:alnum:].,])([0-9]+)[[:blank:]]*(tỷ|triệu)[[:blank:]]*([0-9]{1,3})(?=[^[:alnum:].,]|$)(?![[:blank:]]*(tỷ|triệu|nghìn|ngàn|m2|m²|ha|phòng|pn|wc|tầng|lầu|tháng|năm|ngày|tuần|mặt|hầm|chỗ)\M)',
+                '\1\2.\4 \3', 'g');
+            remaining := content;
+            LOOP
+                matches := regexp_match(remaining,
+                    '(^|[^[:alnum:].,])(([0-9]+(?:[.,][0-9]+)*)[[:space:]]*(tỷ|tỉ|triệu|nghìn|ngàn|đồng|vnd|đ)(?:[[:space:]]*đ(?:ồng)?)?)(?=[^[:alnum:]]|$)');
+                EXIT WHEN matches IS NULL;
+                position := strpos(remaining, matches[1] || matches[2]);
+                prefix := left(content, consumed + position - 1 + length(matches[1]));
+                consumed := consumed + position - 1 + length(matches[1] || matches[2]);
+                remaining := substring(content from consumed + 1);
+                extra_amount := 0;
+                extra := regexp_match(remaining, '^([[:blank:]]*([0-9]+(?:[.,][0-9]+)*)[[:blank:]]*(triệu|nghìn|ngàn))(?=[^[:alnum:]]|$)');
+                IF extra IS NOT NULL AND (
+                    matches[4] IN ('tỷ', 'tỉ') AND extra[3] = 'triệu'
+                    OR matches[4] = 'triệu' AND extra[3] IN ('nghìn', 'ngàn')
+                ) THEN
+                    extra_amount := {{ adapter.quote(target.schema) }}.display_number(extra[2], false)
+                        * CASE extra[3] WHEN 'triệu' THEN 1000000 ELSE 1000 END;
+                    consumed := consumed + length(extra[1]);
+                    remaining := substring(content from consumed + 1);
+                END IF;
+                suffix := remaining;
+                IF transaction = 'rent' THEN
+                    suffix := regexp_replace(suffix, '^[[:space:]]*/[[:space:]]*(1[[:space:]]*)?(tháng|th)\M', '', 'i');
+                END IF;
+                IF suffix ~ '^[[:space:]]*(/|[-–—]|đến\M|tới\M|mỗi\M|trên\M|m[²2]|m\^2)'
+                    OR (suffix ~ '^[[:space:]]*[0-9]' AND suffix !~ '^[[:space:]]*[0-9]+([.,][0-9]+)*[[:space:]]*m[[:space:]]*(²|2|\^[[:space:]]*2)(?=[^[:alnum:]]|$)')
+                    OR prefix ~ '([-–—]|\mđến|\mtới)[[:space:]]*$'
+                    OR prefix ~ '\m(từ|khoảng|trên|dưới|hơn|gần|nhỉnh|tầm)[[:space:]]*$'
+                    OR prefix ~ '(giảm|chiết khấu|nội thất|đặt cọc|dòng tiền|thu nhập|doanh thu|lợi nhuận|tặng|vay|trả trước|trả góp)[^,;.!?\n]{0,40}$'
+                    OR prefix ~ '(tỷ|tỉ|triệu|nghìn|ngàn)[[:space:]]+$'
+                THEN CONTINUE; END IF;
+                IF labelled AND prefix !~ '(giá([[:space:]]+(bán|thuê))?|bán|cho thuê)[[:space:]]*((chỉ|còn|là|với)[[:space:]]*)*[:=]?[[:space:]]*$'
+                THEN CONTINUE; END IF;
+                multiplier := CASE matches[4] WHEN 'tỷ' THEN 1000000000 WHEN 'tỉ' THEN 1000000000
+                    WHEN 'triệu' THEN 1000000 WHEN 'nghìn' THEN 1000 WHEN 'ngàn' THEN 1000 ELSE 1 END;
+                amount := {{ adapter.quote(target.schema) }}.display_number(matches[3], multiplier = 1) * multiplier + extra_amount;
+                IF amount > 0 AND amount = trunc(amount) THEN candidates := array_append(candidates, amount); END IF;
+            END LOOP;
+            RETURN ARRAY(SELECT DISTINCT n FROM unnest(candidates) AS n ORDER BY n);
+        END;
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.listing_value_review(
+            price numeric, area numeric, transaction text, title text, description text)
+        RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $fn$
+        DECLARE
+            candidates numeric[]; matches numeric[]; title_areas numeric[]; description_areas numeric[];
+            price_error text; area_error text;
+            result_price numeric := price; result_area numeric := area;
+        BEGIN
+            IF (transaction = 'sale' AND (price BETWEEN 0.01 AND 99999.99 OR price > 100000000000000))
+                OR (transaction = 'rent' AND (price BETWEEN 0.01 AND 9999.99 OR price > 100000000000)) THEN
+                SELECT array_agg(DISTINCT n) INTO candidates FROM unnest(
+                    {{ adapter.quote(target.schema) }}.price_evidence(title, transaction, false)
+                    || {{ adapter.quote(target.schema) }}.price_evidence(description, transaction, true)) AS n
+                WHERE (transaction = 'sale' AND n BETWEEN 100000 AND 100000000000000)
+                    OR (transaction = 'rent' AND n BETWEEN 10000 AND 100000000000);
+                IF cardinality(candidates) = 1 AND (
+                    EXISTS (SELECT 1 FROM generate_series(3, 9) AS exponent
+                        WHERE price = candidates[1] * power(10::numeric, exponent)
+                            OR candidates[1] = price * power(10::numeric, exponent))
+                    OR transaction = 'rent' AND area > 1 AND price = candidates[1] * area
+                ) THEN result_price := candidates[1];
+                ELSE price_error := 'UNCONFIRMED_PRICE'; END IF;
+            END IF;
+            IF area > 1000000 OR area > 0 AND area < 1 THEN
+                title_areas := {{ adapter.quote(target.schema) }}.area_evidence(title);
+                description_areas := {{ adapter.quote(target.schema) }}.area_evidence(description);
+                SELECT array_agg(DISTINCT n) INTO candidates FROM unnest(
+                    title_areas || description_areas) AS n;
+                SELECT array_agg(DISTINCT n) INTO matches FROM unnest(candidates) AS n
+                WHERE EXISTS (SELECT 1 FROM generate_series(1, 6) AS exponent WHERE area = n * power(10::numeric, exponent));
+                IF area = ANY(candidates) THEN NULL;
+                ELSIF title_areas IS NULL OR description_areas IS NULL THEN area_error := 'UNCONFIRMED_AREA';
+                ELSIF cardinality(matches) = 1 THEN result_area := matches[1];
+                ELSIF area = price AND cardinality(candidates) = 1 THEN result_area := candidates[1];
+                ELSE area_error := 'UNCONFIRMED_AREA'; END IF;
+            END IF;
+            RETURN jsonb_build_object('price', result_price, 'area', result_area, 'price_error', price_error, 'area_error', area_error);
+        END;
+        $fn$;
+
         CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.try_date(value text)
         RETURNS date LANGUAGE plpgsql IMMUTABLE STRICT AS $fn$
         BEGIN
@@ -310,14 +459,14 @@ with province_aliases as (
     {% else %}
     where lower(btrim(r.source::text)) = '{{ source_name }}'
     {% endif %}
-), typed as materialized (
+), parsed as (
     select
         e.*,
         md5(jsonb_build_array(e.source_name, province_reported, district_reported,
             ward_reported, address_reported, address_system)::text) as location_input_key,
         s.source_key,
-        {{ adapter.quote(target.schema) }}.try_numeric(price_reported) as price_value,
-        {{ adapter.quote(target.schema) }}.try_numeric(area_reported) as area_value,
+        {{ adapter.quote(target.schema) }}.try_numeric(price_reported) as price_numeric,
+        {{ adapter.quote(target.schema) }}.try_numeric(area_reported) as area_numeric,
         {{ adapter.quote(target.schema) }}.try_numeric(bedrooms_reported) as bedrooms_reported_value,
         {{ adapter.quote(target.schema) }}.try_date(published_date_reported) as published_date,
         {{ adapter.quote(target.schema) }}.try_timestamp(scraped_at_reported) as scraped_at,
@@ -328,6 +477,19 @@ with province_aliases as (
         end as price_type
     from extracted e
     left join {{ ref('sources') }} s on e.source_name = s.source_name
+), reviewed as (
+    select p.*, case when
+        (transaction_type = 'sale' and (price_numeric between 0.01 and 99999.99 or price_numeric > 100000000000000))
+        or (transaction_type = 'rent' and (price_numeric between 0.01 and 9999.99 or price_numeric > 100000000000))
+        or area_numeric > 1000000 or area_numeric > 0 and area_numeric < 1
+    then {{ adapter.quote(target.schema) }}.listing_value_review(price_numeric, area_numeric, transaction_type, title, description)
+    end as value_review
+    from parsed p
+), typed as materialized (
+    select r.*,
+        coalesce((value_review ->> 'price')::numeric, price_numeric) as price_value,
+        coalesce((value_review ->> 'area')::numeric, area_numeric) as area_value
+    from reviewed r
 ), location_inputs as materialized (
     select distinct location_input_key, source_name, province_reported, district_reported,
         ward_reported, address_reported, address_system
@@ -507,11 +669,17 @@ with province_aliases as (
                     or round(price_value, 2) >= 10000000000000000000000::numeric
                 ) then
                     jsonb_build_object('field', 'price', 'code', 'INVALID_PRICE', 'message', 'Expected a positive finite price that fits numeric(24,2)') end,
+                case when value_review ->> 'price_error' is not null then
+                    jsonb_build_object('field', 'price', 'code', value_review ->> 'price_error',
+                        'message', 'Extreme source price lacks a reliable matching total price; review the original record') end,
                 case when area_reported is not null and (
                     area_value is null or area_value <= 0
                     or area_value >= 10000000000000000::numeric
                 ) then
                     jsonb_build_object('field', 'area', 'code', 'INVALID_AREA', 'message', 'Expected a positive finite area within the supported range') end,
+                case when value_review ->> 'area_error' is not null then
+                    jsonb_build_object('field', 'area', 'code', value_review ->> 'area_error',
+                        'message', 'Extreme source area lacks reliable matching area evidence; dimensions alone do not confirm the listed area') end,
                 case when bedrooms_reported is not null and (
                     bedrooms_value is null or bedrooms_value < 0 or bedrooms_value <> trunc(bedrooms_value)
                     or bedrooms_value > 2147483647
