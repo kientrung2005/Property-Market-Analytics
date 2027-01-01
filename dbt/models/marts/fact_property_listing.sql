@@ -1,3 +1,8 @@
+{% set schema = adapter.quote(target.schema) %}
+with province_aliases as (
+    select unnest(string_to_array(alias_keys, '|')) as alias_key
+    from {{ ref('provinces') }}
+)
 select
     s.listing_fact_key,
     ds.source_key,
@@ -14,7 +19,12 @@ select
     s.title,
     s.description,
     s.address_reported,
+    s.address_system,
     s.address_clean,
+    s.address_source,
+    case when l.ward_code is not null and (
+        ad.detail is null or ad.detail !~* '\m(phường|quận|xã|huyện|thành phố)\M'
+    ) then concat_ws(', ', ad.detail, l.ward_name, l.province_name) end as address_normalized,
     s.price_vnd,
     s.price_type,
     s.area_sqm,
@@ -30,6 +40,21 @@ from {{ ref('stg_valid_listings') }} s
 left join {{ ref('dim_source') }} ds on s.source_key = ds.source_key
 left join {{ ref('dim_property_type') }} p on s.property_type_code = p.property_type_code
 left join {{ ref('dim_location') }} l on s.location_key = l.location_key
+left join lateral (
+    select string_agg(btrim(part), ', ' order by position) as detail
+    from regexp_split_to_table(coalesce(s.address_clean, ''), E'[,;\n\r]+')
+        with ordinality as parts(part, position)
+    where nullif(btrim(part), '') is not null
+        and btrim(part) !~* '^(phường[[:space:]]|xã[[:space:]]|thị trấn[[:space:]]|đặc khu[[:space:]]|quận[[:space:]]|huyện[[:space:]]|thị xã[[:space:]]|thành phố[[:space:]]|p[.]|q[.]|x[.]|h[.]|tt[.]|tx[.]|tp[.])'
+        and {{ schema }}.geo_key(part) <> all(array_remove(array[
+            {{ schema }}.geo_key(s.province_reported), {{ schema }}.geo_key(l.province_name),
+            {{ schema }}.geo_key(s.district_reported), {{ schema }}.geo_key(l.district_name),
+            {{ schema }}.geo_key(s.ward_reported), {{ schema }}.geo_key(l.ward_observed),
+            {{ schema }}.geo_key(l.ward_name)], null))
+        and not exists (
+            select 1 from province_aliases pa where pa.alias_key = {{ schema }}.geo_key(part)
+        )
+) ad on true
 left join {{ ref('dim_date') }} cd on s.crawl_date = cd.full_date
 left join {{ ref('dim_date') }} pd on s.published_date = pd.full_date
 left join {{ ref('dim_price_band') }} pb

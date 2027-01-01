@@ -5,7 +5,5 @@ select
     band_type,
     min_area_sqm,
     max_area_sqm,
-    sort_order,
-    band_version
+    sort_order
 from {{ ref('area_bands') }}
-where band_version = '{{ var("band_version") }}'

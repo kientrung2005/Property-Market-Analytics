@@ -1,3 +1,11 @@
+{{ config(
+    indexes=[
+        {'columns': ['location_key']},
+        {'columns': ['listing_fact_key'], 'unique': true}
+    ],
+    post_hook='analyze {{ this }}'
+) }}
+
 select
     listing_fact_key,
     source_key,
@@ -12,7 +20,7 @@ select
     property_type_code,
     price_type,
     case when price_type = 'fixed' then price_value::numeric(24,2) end as price_vnd,
-    area_value::numeric(18,2) as area_sqm,
+    area_value as area_sqm,
     bedrooms_value::integer as bedrooms,
     bedrooms_source,
     province_reported,
@@ -21,8 +29,11 @@ select
     province_name,
     district_name,
     ward_name,
+    ward_current_hints,
     address_reported,
+    address_system,
     address_clean,
+    address_source,
     published_date,
     scraped_at,
     crawl_date,

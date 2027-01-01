@@ -3,6 +3,9 @@ version: '1.0.0'
 config-version: 2
 profile: property_market_analytics
 
+on-run-start:
+  - '{{ listing_functions() }}'
+
 model-paths: [models]
 seed-paths: [data]
 clean-targets: [target, dbt_packages]
@@ -11,9 +14,6 @@ vars:
   raw_schema: raw
   raw_table: raw_listings
   date_start: '2020-01-01'
-  mapping_version: v1
-  band_version: v2
-  validation_version: v1
 
 models:
   property_market_analytics:
@@ -24,12 +24,27 @@ models:
 
 seeds:
   property_market_analytics:
+    +post-hook: 'analyze {{ this }}'
     sources:
       +column_types:
         source_key: integer
     property_types:
       +column_types:
         property_type_key: integer
+    provinces:
+      +column_types:
+        province_code: text
+    ward_map:
+      +column_types:
+        province_code: text
+        ward_code: text
+        province_old_code: text
+        district_old_code: text
+        ward_old_code: text
+        is_full_mapping: boolean
+    project_locations:
+      +column_types:
+        ward_code: text
     price_bands:
       +column_types:
         price_band_key: integer

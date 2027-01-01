@@ -18,7 +18,7 @@ models:
         data_tests: [unique, not_null]
 
   - name: dim_location
-    description: Tỉnh quy về danh mục 34 tỉnh; tên huyện/xã làm sạch theo nguồn, không tự suy ra xã mới hoặc mã địa giới.
+    description: Tỉnh và xã mới tra theo seed; giữ địa danh quan sát được. Ưu tiên địa chỉ mới được nguồn xác nhận; nội dung chỉ giúp chọn khi nêu rõ phường mới và không mâu thuẫn địa bàn. Địa chỉ cũ chỉ đổi khi đích duy nhất và nhập toàn bộ; thiếu bằng chứng giữ ambiguous.
     columns:
       - name: location_key
         data_tests: [unique, not_null]
@@ -27,9 +27,24 @@ models:
           - not_null
           - accepted_values:
               arguments:
-                values: [province_only, unmapped, unknown]
+                values: [ward_source_new, ward_from_text, ward_from_old, ward_new_name, ambiguous, province_only, unmapped, unknown]
       - name: ward_name
-        description: Tên xã/phường quan sát được đã làm sạch; có thể là tên cũ, chưa phải kết quả ánh xạ xã mới.
+        description: Tên xã/phường mới từ seed khi ánh xạ được duy nhất; null nếu chưa xác định.
+      - name: ward_code
+        description: Mã xã mới dạng text giữ số 0 đầu; null khi chia tách hoặc chưa khớp.
+        data_tests:
+          - relationships:
+              arguments: {to: "ref('ward_map')", field: ward_code}
+      - name: ward_observed
+        description: Tên xã/phường đã làm sạch từ tin đăng, có thể là tên cũ.
+      - name: address_system
+        description: Dấu địa chỉ cũ/mới do crawler lưu từ trường nguồn; file cũ không có dấu vẫn xử lý thận trọng.
+      - name: ward_candidates
+        description: Các mã và tên xã mới có khả năng khớp; không tự chọn khi có nhiều đích.
+      - name: ward_current_hints
+        description: Phường mới được nêu rõ trong nội dung và khớp danh mục; chỉ dùng khi không mâu thuẫn địa bàn nguồn.
+      - name: ward_type_fallback
+        description: Nhãn xã/phường của nguồn không có trong danh mục cùng tên và địa bàn; đã xét theo tên, vẫn giữ mọi đích khi chia tách.
 
   - name: dim_date
     description: Lịch ngày; khóa 0 dành cho ngày đăng chưa biết. Tuần theo ISO và ngày cào theo giờ Việt Nam.
@@ -42,7 +57,7 @@ models:
   - name: dim_price_band
     description: >-
       Giá bán tổng và giá thuê tháng, tách Thỏa thuận và Chưa biết.
-      Sáu khoảng giá số cho mỗi loại giao dịch. Mốc v2 dựa trên phân bố 243230 bản ghi từ ba nguồn ngày 2026-12-21;
+      Sáu khoảng giá số cho mỗi loại giao dịch. Các mốc dựa trên phân bố 243230 bản ghi từ ba nguồn ngày 2026-12-21;
       trung vị giá số dương là 4.4 tỷ bán và 8 triệu/tháng thuê.
       Cận dưới bao gồm, cận trên không bao gồm. Nhóm giá không xác nhận giá trị hợp lý;
       giá cực đoan chưa xác minh vẫn thuộc khoảng tương ứng. Giữ mốc cố định giữa các lần cào.
@@ -63,7 +78,7 @@ models:
   - name: dim_area_band
     description: >-
       Khoảng diện tích m² dùng chung các loại bất động sản; phân tích cùng dim_property_type.
-      Mốc v2 dựa trên 240012 giá trị diện tích dương trong dữ liệu ngày 2026-12-21:
+      Các mốc dựa trên 240012 giá trị diện tích dương trong dữ liệu ngày 2026-12-21:
       trung vị 62 m², phân vị 90 là 200 m², phân vị 99 là 1680 m².
       Sáu khoảng, từ dưới 30 đến từ 200 m²; giữ các khoảng giữa quanh vùng tập trung nhiều tin.
       Cận dưới bao gồm, cận trên không bao gồm. Nhóm diện tích không xác nhận giá trị hợp lý.
@@ -88,6 +103,17 @@ models:
           Ưu tiên trường nguồn; chỉ bù từ tiêu đề/mô tả khi số phòng nêu rõ và không mâu thuẫn.
           Không suy số phòng ngủ cho đất và bất động sản thương mại.
           Các dạng khoảng số, PN+1, số tối thiểu hoặc số phòng mỗi tầng/căn được đánh dấu ambiguous.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [source, title, description, ambiguous, unknown]
+      - name: address_clean
+        description: Địa chỉ nguồn làm sạch; chỉ bù tên đường/số nhà nêu rõ khi nguồn chỉ có địa giới hoặc thiếu địa chỉ. Chưa phải địa chỉ đã ánh xạ phường mới.
+      - name: address_normalized
+        description: Ghép chi tiết đường/số nhà với xã và tỉnh mới khi ánh xạ duy nhất; bỏ huyện cũ. Null khi chưa xác định hoặc không tách được địa giới khỏi chi tiết.
+      - name: address_source
+        description: Nguồn bổ sung địa chỉ; ambiguous giữ địa chỉ nguồn vì có nhiều đường khác nhau. Không suy phường mới từ mô tả.
         data_tests:
           - not_null
           - accepted_values:
@@ -136,6 +162,10 @@ models:
           - accepted_values:
               arguments:
                 values: [fixed, negotiable, unknown]
+      - name: area_sqm
+        description: Diện tích m² giữ nguyên phần lẻ từ raw; không làm tròn trước khi tính giá/m² hoặc phân khoảng diện tích.
+      - name: price_per_sqm_vnd
+        description: Giá tổng chia diện tích; đơn vị đồng/m² khi bán và đồng/m²/tháng khi thuê. Null khi thiếu giá số hoặc diện tích.
       - name: transaction_type
         data_tests:
           - not_null

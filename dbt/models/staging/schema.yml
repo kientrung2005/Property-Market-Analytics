@@ -1,5 +1,65 @@
 version: 2
 
+seeds:
+  - name: project_locations
+    description: >-
+      Địa chỉ mới của các khu căn hộ có nguồn cơ quan địa phương xác nhận.
+      Chỉ dùng tên dự án trong tiêu đề hoặc địa chỉ tin căn hộ đúng tỉnh;
+      bỏ ngữ cảnh gần/cạnh/cách và không ghi đè dấu địa chỉ mới của nguồn.
+      Gợi ý vẫn phải tương thích địa bàn và các bằng chứng khác trong dim_location.
+    columns:
+      - name: ward_code
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('ward_map')", field: ward_code}
+      - name: source_url
+        data_tests: [not_null]
+  - name: ward_aliases
+    description: >-
+      Tên phường đã nhập toàn bộ trong các đợt 2021 và 2024, tra theo tỉnh và quận.
+      source_url lưu văn bản đối chiếu. Chỉ nối tới tên cũ trong ward_map;
+      nếu đơn vị trung gian tiếp tục bị chia thì vẫn giữ đầy đủ các đích và trạng thái ambiguous.
+      Quận 2 và Quận 9 được tra qua địa bàn Thủ Đức theo Nghị quyết 1111/NQ-UBTVQH14.
+    columns:
+      - name: ward_reported
+        data_tests: [not_null]
+      - name: ward_lookup
+        data_tests: [not_null]
+      - name: source_url
+        data_tests: [not_null]
+  - name: provinces
+    description: Danh mục 34 tỉnh với mã text hai chữ số và alias tên cũ.
+    columns:
+      - name: province_code
+        data_tests: [unique, not_null]
+      - name: province_name
+        data_tests: [unique, not_null]
+  - name: ward_map
+    description: >-
+      Bảng chuyển đổi toàn quốc, nhập từ Excel công khai của Cục Thống kê
+      https://danhmuchanhchinh.nso.gov.vn/TAPTIN/BangChuyendoiĐVHCmoi_cu_final.xlsx.
+      Giữ đủ các quan hệ một phần và toàn bộ; mã dạng text có số 0 đầu.
+      Tên xã mới đối chiếu theo mã với data/xa.csv của Địa Chỉ Việt,
+      https://github.com/HuyChuong/vietnam-administrative-units, dữ liệu theo văn bản đến 2026-09-20.
+      Nguồn bổ sung tên hiện hành có giấy phép CC BY 4.0
+      https://creativecommons.org/licenses/by/4.0/; đã chọn cột, chuẩn hóa Unicode,
+      bổ sung cờ is_full_mapping và ghép tên theo mã; không dùng bảng xã cũ của nguồn bổ sung.
+      Bảng gốc trước/sau 2025-07-01 không bao phủ mọi tên xã đã bỏ từ những đợt trước đó.
+    columns:
+      - name: province_code
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('provinces')", field: province_code}
+      - name: ward_code
+        description: Mã có thể lặp vì nhiều đơn vị cũ cùng nhập vào một đơn vị mới.
+        data_tests: [not_null]
+      - name: ward_name_new
+        data_tests: [not_null]
+      - name: is_full_mapping
+        data_tests: [not_null]
+
 sources:
   - name: raw
     database: '{{ target.database }}'
@@ -7,7 +67,7 @@ sources:
     tables:
       - name: raw_listings
         identifier: '{{ var("raw_table") }}'
-        description: Mỗi tin là một dòng với 17 cột riêng như Retail; các trường nguồn giữ dạng text, dbt xử lý kiểu dữ liệu.
+        description: Mỗi tin là một dòng với các cột nguồn giữ dạng text; dbt xử lý kiểu dữ liệu. File cũ thiếu address_system vẫn nạp được.
         columns:
           - name: source
             data_type: text
@@ -38,6 +98,9 @@ sources:
             data_type: text
           - name: address
             data_type: text
+          - name: address_system
+            data_type: text
+            description: current khi nguồn có trường địa chỉ sau sáp nhập rõ ràng; legacy khi có căn cứ địa chỉ cũ. Null nếu chưa biết; không suy từ việc thiếu huyện.
           - name: published_date
             data_type: text
           - name: scraped_at
@@ -57,7 +120,7 @@ sources:
 
 models:
   - name: stg_listings
-    description: Đọc 17 cột raw, ép kiểu an toàn, phát hiện lỗi và đánh dấu bản sao; ghép các cột nguồn thành JSON cho quarantine.
+    description: Đọc cột raw, ép kiểu an toàn, phát hiện lỗi và đánh dấu bản sao; ghép các cột nguồn thành JSON cho quarantine.
     columns:
       - name: error_details
         description: Mảng JSON lỗi; mảng rỗng nghĩa là bản ghi đạt quy tắc kiểm tra.
