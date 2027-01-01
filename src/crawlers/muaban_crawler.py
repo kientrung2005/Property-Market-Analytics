@@ -21,8 +21,8 @@ from configs.settings import load_settings
 from src.crawlers.base_crawler import BaseCrawler
 from src.crawlers.raw_listing import CrawlTransaction, Listing, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
-from src.utils.listing_utils import REQUEST_RETRIES, fetch_html, is_negotiable_price, vietnam_date
-from src.utils.location_utils import normalize_province
+from src.utils.listing_utils import REQUEST_RETRIES, area_from_display, fetch_html, is_negotiable_price, price_units, total_listing_price, vietnam_date
+from src.utils.location_utils import normalize_admin, normalize_province, province_key
 
 
 BASE_URL = "https://muaban.net"
@@ -50,8 +50,6 @@ CATEGORY_GROUPS = {
     "land": ("đất", "trang trại"),
 }
 LISTING_ID = re.compile(r"-id(\d+)/?$")
-AREA = re.compile(r"^([0-9]+(?:[.,][0-9]+)*)\s*m[²2](?:\s|$)", re.IGNORECASE)
-MONTHLY_PRICE = re.compile(r"/\s*(?:1\s*)?tháng\s*$", re.IGNORECASE)
 LISTING_DATA = SoupStrainer("script", id="__NEXT_DATA__")
 
 
@@ -84,31 +82,25 @@ def parameters(entry: dict) -> dict[str, str]:
     }
 
 
-def listing_price(entry: dict, transaction: Transaction) -> int | Literal["Thỏa thuận"] | None:
+def listing_price(entry: dict, transaction: Transaction, area: object = None) -> int | Literal["Thỏa thuận"] | None:
     price = entry.get("price")
     display = clean_text(entry.get("price_display")) or ""
     if is_negotiable_price(display):
         return "Thỏa thuận"
-    if type(price) is not int or price <= 0 or not display:
+    if not display:
         return None
-    if transaction == "rent":
-        return price if display.count("/") == 1 and MONTHLY_PRICE.search(display) else None
-    return price if "/" not in display else None
+    if area is None:
+        attributes = [a.get("value", "") for a in entry.get("attributes") or [] if isinstance(a, dict)]
+        area = listing_area(attributes, parameters(entry))
+    if transaction == "rent" and not any(unit in ("tháng", "1tháng") for unit in price_units(display)):
+        return None
+    return total_listing_price(display, transaction, area=area, total_price=price)
 
 
 def listing_area(attributes: list[str], fields: dict[str, str]) -> float | None:
     for value in [*attributes, fields.get("Diện tích đất", ""), fields.get("Diện tích sử dụng", "")]:
-        match = AREA.match(value)
-        if match:
-            number = match[1]
-            if "," in number:
-                number = number.replace(".", "").replace(",", ".")
-            elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+", number):
-                number = number.replace(".", "")
-            try:
-                return float(number)
-            except ValueError:
-                continue
+        if (area := area_from_display(value)) is not None:
+            return area
     return None
 
 
@@ -135,8 +127,10 @@ def admin_areas(entry: dict, transaction: Transaction) -> tuple[str | None, str 
         parts = [part.strip() for part in merged_address.split(",") if part.strip()]
         province = normalize_province(parts[-1]) if parts else None
         if province:
-            ward = next((part for part in parts[:-1] if part.startswith(("Phường ", "Xã ", "Đặc khu "))), None)
-            return province, None, ward
+            ward = next((name for part in parts[:-1] if (name := normalize_admin(part, "ward"))), None)
+            if ward:
+                district = next((name for part in parts[:-1] if (name := normalize_admin(part, "district"))), None)
+                return province, district, ward
     location = clean_text(entry.get("location")) or ""
     names = [part.strip() for part in location.split(",")]
     section = SECTIONS[transaction][0]
@@ -153,11 +147,14 @@ def admin_areas(entry: dict, transaction: Transaction) -> tuple[str | None, str 
             if isinstance(place, dict) and place.get("id") == entry["city_id"]
             and (name := normalize_province(place.get("name")))
         ), None)
+    names.extend(name for crumb in links[1:] if (name := clean_text(crumb.get("name"))))
+    names.extend(name for place in entry.get("locations_display") or []
+                 if isinstance(place, dict) and (name := clean_text(place.get("name"))))
     if not province:
         province = next((name for part in reversed(names) if (name := normalize_province(part))), None)
-    names.extend(name for crumb in links[1:] if (name := clean_text(crumb.get("name"))))
-    district = next((name for name in names if normalize_province(name) is None and name.startswith(("Quận ", "Huyện ", "Thị xã ", "TP. ", "Thành phố "))), None)
-    ward = next((name for name in names if name.startswith(("Phường ", "Xã ", "Thị trấn ", "Đặc khu "))), None)
+    district = next((normalized for name in names if normalize_province(name) is None
+                     and (normalized := normalize_admin(name, "district"))), None)
+    ward = next((normalized for name in names if (normalized := normalize_admin(name, "ward"))), None)
     return province, district, ward
 
 
@@ -183,7 +180,20 @@ def build_listing(
         or fields.get("Loại hình nhà ở") or fields.get("Loại hình đất") or clean_text(entry.get("category_name"))
     )
     province, district, ward = admin_areas(entry, transaction)
+    area = listing_area(attributes, fields)
     description = clean_text(entry.get("summary"))
+    merged_address = clean_text(entry.get("merge_address"))
+    merged_parts = [part.strip() for part in (merged_address or "").split(",") if part.strip()]
+    merged_province = normalize_province(merged_parts[-1]) if merged_parts else None
+    merged_ward = next((name for part in merged_parts[:-1] if (name := normalize_admin(part, "ward"))), None)
+    province_names = {province_key(merged_province)} if merged_province else set()
+    if merged_province == "Hồ Chí Minh":
+        province_names.update(("hcm", "saigon"))
+    current_address = bool(
+        merged_parts and province_key(merged_parts[-1]) in province_names
+        and not any(re.match(r"^(quận|huyện|thị xã|thành phố|tp[.]|q[.]|h[.]|tx[.])", part, re.I)
+                    for part in merged_parts[:-1])
+    )
 
     return {
         "source": "muaban",
@@ -193,13 +203,14 @@ def build_listing(
         "description": description or None,
         "transaction_type": transaction,
         "property_type": property_type(entry, category),
-        "price": listing_price(entry, transaction),
-        "area": listing_area(attributes, fields),
+        "price": listing_price(entry, transaction, area),
+        "area": area,
         "bedrooms": room_count(fields.get("Số phòng ngủ"), attributes, "PN"),
         "province": province,
         "district": district,
         "ward": ward,
-        "address": clean_text(entry.get("merge_address")) or clean_text(entry.get("address")) or clean_text(entry.get("location")),
+        "address": merged_address or clean_text(entry.get("address")) or clean_text(entry.get("location")),
+        "address_system": "current" if current_address and merged_ward and ward == merged_ward and district is None else None,
         "published_date": publication_date(entry.get("publish_at")),
         "scraped_at": scraped_at,
         "crawl_run_id": run_id,
@@ -332,6 +343,7 @@ class MuabanCrawler(BaseCrawler):
     def crawl_transaction(self, transaction: Transaction, now: datetime, run_id: str) -> list[Listing]:
         _, subcategory = SECTIONS[transaction]
         seen: set[str] = set()
+        seen_pages: dict[str, set[frozenset[str]]] = {}
         records: list[Listing] = []
         scraped_at = now.isoformat()
 
@@ -354,6 +366,8 @@ class MuabanCrawler(BaseCrawler):
 
         for page_number, page_url, payload in self.iter_listing_pages(transaction):
             self.check_cancelled()
+            partition = urlsplit(page_url).path
+            partition_pages = seen_pages.setdefault(partition, set())
             for attempt in range(REQUEST_RETRIES + 1):
                 group = payload["props"]["pageProps"]["classified"]
                 items = group["items"]
@@ -361,17 +375,19 @@ class MuabanCrawler(BaseCrawler):
                     item for item in items if isinstance(item, dict)
                     and (item.get("category_id"), item.get("subcategory_id")) == (33, subcategory)
                 ]
-                if not items or any(str(item.get("id") or "") not in seen for item in eligible):
+                if items and not eligible:
+                    raise ValueError(f"Muaban.net returned no eligible {transaction} listings at {page_url}.")
+                page_ids = frozenset(str(item.get("id") or "") for item in eligible)
+                if not items or page_ids not in partition_pages:
                     break
                 if attempt == REQUEST_RETRIES:
-                    raise ValueError(f"Muaban.net page {page_number} still returned no new {transaction} listing IDs after {attempt + 1} loads at {page_url}.")
+                    raise ValueError(f"Muaban.net repeated {transaction} page {page_number} after {attempt + 1} loads at {page_url}.")
                 print(f"Retrying repeated Muaban.net {transaction} page {page_number}, attempt {attempt + 2}/3.", file=sys.stderr, flush=True)
                 payload = self.load_page(page_url, page_number)
             self.record_page(transaction)
             if not items:
                 continue
-
-            previous_ids = len(seen)
+            partition_pages.add(page_ids)
             remaining = self.limit - len(records) if self.limit is not None else None
             candidates = listing_links(items)
             records.extend(islice((
@@ -380,8 +396,6 @@ class MuabanCrawler(BaseCrawler):
             ), remaining))
             if self.limit is not None and len(records) == self.limit:
                 break
-            if len(seen) == previous_ids:
-                raise ValueError(f"Muaban.net page {page_number} returned no new {transaction} listing IDs.")
         else:
             self.checks[transaction].pagination_finished = True
 

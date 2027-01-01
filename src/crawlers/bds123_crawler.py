@@ -4,7 +4,6 @@ import re
 import sys
 from collections.abc import Callable, Iterator
 from datetime import datetime
-from decimal import Decimal
 from itertools import count, islice
 from math import ceil, isfinite
 from pathlib import Path
@@ -21,8 +20,8 @@ from configs.settings import load_settings
 from src.crawlers.base_crawler import BaseCrawler
 from src.crawlers.raw_listing import CrawlTransaction, Listing, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
-from src.utils.listing_utils import fetch_html, is_negotiable_price, vietnam_date
-from src.utils.location_utils import normalize_province
+from src.utils.listing_utils import area_from_display, fetch_html, price_units, total_listing_price, vietnam_date
+from src.utils.location_utils import normalize_admin, normalize_province
 
 
 BASE_URL = "https://bds123.vn"
@@ -30,10 +29,10 @@ HOSTS = {"bds123.vn", "www.bds123.vn"}
 LISTINGS_PER_PAGE = 20
 SECTIONS: dict[Transaction, str] = {"sale": "/mua-ban-nha-dat.html", "rent": "/cho-thue-nha-dat.html"}
 LISTING_ID = re.compile(r"-pr(\d+)\.html$")
-NUMBER = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)"
-AREA = re.compile(rf"^({NUMBER})\s*m[²2]", re.IGNORECASE)
-PRICE_UNITS = {"tỷ": 10**9, "tỉ": 10**9, "triệu": 10**6, "nghìn": 1000, "ngàn": 1000, "đồng": 1, "đ": 1}
-PRICE_AMOUNT = re.compile(rf"({NUMBER})\s*({'|'.join(PRICE_UNITS)})\b")
+MONEY = r"\d+(?:[.,]\d+)*\s*(?:tỷ|tỉ|triệu|nghìn|ngàn|đồng|vnd|đ)(?!\w)"
+TEXT_PRICE = re.compile(rf"(?<![\w.,]){MONEY}(?:\s*{MONEY})*", re.IGNORECASE)
+PRICE_LABEL = re.compile(r"(?:giá(?:\s+(?:bán|thuê))?|bán|cho thuê)\s*(?:(?:chỉ|còn|là|với)\s*)*[:=]?\s*$", re.IGNORECASE)
+OTHER_PRICE = re.compile(r"(?:giảm|chiết khấu|nội thất|đặt cọc|dòng tiền|thu nhập|doanh thu|lợi nhuận|tặng|vay|trả trước|trả góp)[^,;.!?\n]{0,40}$", re.IGNORECASE)
 PROPERTY_TYPES = {
     "apartment": ("căn hộ", "chung cư", "condotel"),
     "house": ("nhà riêng", "nhà nguyên căn", "nhà mặt tiền", "nhà mặt phố", "biệt thự", "nhà phố"),
@@ -50,17 +49,6 @@ def fetch_page(url: str, wait: Callable[[float], None] = sleep, *, interval: flo
 
 def text(tag: Tag | None) -> str | None:
     return (tag.get_text(" ", strip=True) or None) if tag else None
-
-
-def number(value: str, *, group_thousands: bool = False) -> Decimal:
-    if "." in value and "," in value:
-        decimal_point = "." if value.rfind(".") > value.rfind(",") else ","
-        grouping = "," if decimal_point == "." else "."
-        return Decimal(value.replace(grouping, "").replace(decimal_point, "."))
-    if group_thousands or value.count(".") > 1 or value.count(",") > 1:
-        if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", value):
-            return Decimal(re.sub(r"[.,]", "", value))
-    return Decimal(value.replace(",", "."))
 
 
 def schema_entities(page: BeautifulSoup, schema_type: str) -> Iterator[dict]:
@@ -81,29 +69,43 @@ def offer_price(offer: dict | None) -> int | None:
     return None
 
 
+def text_prices(content: str | None, transaction: Transaction, *, labelled: bool = False) -> set[int]:
+    candidates = set()
+    for match in TEXT_PRICE.finditer(content or ""):
+        prefix, suffix = content[:match.start()], content[match.end():]
+        if transaction == "rent":
+            suffix = re.sub(r"^\s*/\s*(?:1\s*)?tháng\b", "", suffix, flags=re.IGNORECASE)
+        # Unit prices, ranges and unfinished amounts cannot confirm a total price.
+        if (re.match(r"\s*(?:/|[-–]|đến\b|tới\b|mỗi\b|trên\b|m[²2]|m\^2|\d)", suffix, re.IGNORECASE)
+                or re.search(r"(?:[-–]|\bđến|\btới)\s*$", prefix, re.IGNORECASE)
+                or re.search(r"\b(?:từ|khoảng|trên|dưới|hơn|gần|nhỉnh|tầm)\s*$", prefix, re.IGNORECASE)
+                or OTHER_PRICE.search(prefix)):
+            continue
+        if labelled and not PRICE_LABEL.search(prefix):
+            continue
+        value = total_listing_price(match.group(), transaction)
+        if type(value) is int:
+            candidates.add(value)
+    return candidates
+
+
 def price_from_display(
-    display: str, transaction: Transaction, structured_price: int | None = None,
+    display: str, transaction: Transaction, structured_price: int | None = None, area: object = None,
+    *, title: str | None = None, description: str | None = None,
 ) -> int | Literal["Thỏa thuận"] | None:
-    if is_negotiable_price(display):
-        return "Thỏa thuận"
-    amount, _, unit = display.casefold().partition("/")
-    amount = amount.strip()
-    if unit and (transaction == "sale" or not re.fullmatch(r"\s*(?:1\s*)?tháng\s*", unit)):
-        return None
-    parts = PRICE_AMOUNT.findall(amount)
-    if not parts or PRICE_AMOUNT.sub("", amount).strip():
-        return None
-    if structured_price is not None:
-        return structured_price
-    total = sum(
-        number(value, group_thousands=PRICE_UNITS[currency] == 1) * PRICE_UNITS[currency]
-        for value, currency in parts
-    )
-    return int(total) if total > 0 and total == int(total) else None
+    price = total_listing_price(display, transaction, area=area, total_price=structured_price)
+    if type(price) is not int or "m2" in price_units(display):
+        return price
+    candidates = text_prices(title, transaction) | text_prices(description, transaction, labelled=True)
+    for confirmed in candidates:
+        # Recover exact thousand/million/billion scale errors, without guessing a multiplier.
+        if any(price == confirmed * scale or confirmed == price * scale for scale in (1000, 10**6, 10**9)):
+            return confirmed if len(candidates) == 1 else None
+    return price
 
 
 def room_count(value: str | None) -> int | None:
-    match = re.match(r"^(\d+)\b", value or "")
+    match = re.fullmatch(r"(\d+)(?:\.0+)?(?:\s*(?:phòng(?:\s+ngủ)?|PN))?", (value or "").strip(), re.IGNORECASE)
     return int(match[1]) if match else None
 
 
@@ -132,8 +134,25 @@ def build_list_record(
     location = property_data.get("address")
     location = location if isinstance(location, dict) else {}
     stats = card.select_one(".post-content > div.mt-2, .post-content > div.hstack") or card
-    address = location.get("streetAddress") or text(card.select_one(".post-content > div.mt-2 span.line-row-1"))
+    pin = card.select_one('svg use[href$="#icon-map-pin"]')
+    pin_row = pin.find_parent("svg").parent if pin else None
+    visible_address = text(pin_row.select_one("span.line-row-1")) if pin_row else None
+    address = location.get("streetAddress") or visible_address
     places = [part.strip() for part in address.split(",") if part.strip()] if isinstance(address, str) else []
+    visible_places = [part.strip() for part in (visible_address or "").split(",") if part.strip()]
+    province = (normalize_province(location.get("addressRegion"))
+                or normalize_province(places[-1] if len(places) >= 2 else None)
+                or normalize_province(location.get("addressLocality")))
+    visible_province = normalize_province(visible_places[-1]) if visible_places else None
+    if not province or not visible_province or province == visible_province:
+        places.extend(part for part in visible_places if part not in places)
+    province = province or visible_province
+    locality = location.get("addressLocality")
+    ward = next((name for part in places if (name := normalize_admin(part, "ward"))), None)
+    ward = ward or normalize_admin(location.get("addressSubLocality"), "ward") or normalize_admin(locality, "ward")
+    district = next((name for part in places if (name := normalize_admin(part, "district"))), None)
+    if district is None and isinstance(locality, str) and locality.strip() and not normalize_admin(locality, "ward") and not normalize_province(locality):
+        district = normalize_admin(locality, "district") or locality.strip()
     title = offer.get("name") or text(card.select_one("h3.post-title"))
     label = (title or "").casefold().removeprefix("chính chủ ").removeprefix("cần ")
     label = label.removeprefix("bán ").removeprefix("cho thuê ")
@@ -141,8 +160,12 @@ def build_list_record(
     floor = property_data.get("floorSize") or {}
     area = floor.get("value") if isinstance(floor, dict) and floor.get("unitText") in ("m²", "m2") else None
     if type(area) not in (int, float) or not isfinite(area) or area <= 0:
-        match = next((match for span in stats.select("span") if (match := AREA.match(text(span) or ""))), None)
-        area = float(number(match[1])) if match else None
+        area = None
+    visible_area = next((size for span in stats.select("span")
+                         if (size := area_from_display(text(span))) is not None), None)
+    # The visible area includes grouping separators that can be lost in JSON-LD.
+    if visible_area is not None:
+        area = visible_area
     published_date = None
     if isinstance(posted := metadata.get("datePosted"), str):
         try:
@@ -150,8 +173,9 @@ def build_list_record(
         except ValueError:
             pass
     display = text(stats.select_one("span.text-emerald")) or ""
-    price = price_from_display(display, transaction, offer_price(offer))
     description = offer.get("description") or text(card.select_one(".post-content > p"))
+    price = price_from_display(display, transaction, offer_price(offer), area,
+                               title=title, description=description)
 
     return {
         "source": "bds123",
@@ -164,10 +188,11 @@ def build_list_record(
         "price": price,
         "area": area,
         "bedrooms": room_count(str(property_data.get("numberOfBedrooms"))),
-        "province": normalize_province(location.get("addressRegion")) or normalize_province(places[-1] if len(places) >= 2 else None),
-        "district": location.get("addressLocality") or next((part for part in places[:-1] if part.startswith(("Quận ", "Huyện ", "Thị xã "))), None),
-        "ward": next((part for part in places if part.startswith(("Phường ", "Xã ", "Thị trấn ", "Đặc khu "))), None),
+        "province": province,
+        "district": district,
+        "ward": ward,
         "address": address,
+        "address_system": None,
         "published_date": published_date,
         "scraped_at": scraped_at,
         "crawl_run_id": run_id,

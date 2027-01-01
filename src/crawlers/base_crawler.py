@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 from src.crawlers.raw_listing import CrawlTransaction, Listing, Transaction
-from src.storage.s3_client import S3UploadError, upload_json
+from src.storage.s3_client import S3UploadError, upload_json, validate_s3_upload
 from src.utils.listing_utils import serialize_listings, vietnam_date, write_json
 
 Item = TypeVar("Item")
@@ -65,7 +65,7 @@ class BaseCrawler(ABC):
                 getattr(self, "pages", None) is not None or getattr(self, "limit", None) is not None
                 or getattr(self, "start_page", 1) != 1
             )
-            if check.collected == 0 and not check.empty_result:
+            if check.collected == 0 and not (check.empty_result and check.pagination_finished):
                 check.status = "incomplete"
             elif limited:
                 check.status = "limited"
@@ -171,6 +171,8 @@ class BaseCrawler(ABC):
                         check.status = "incomplete"
                         check.error = str(error)
                         blocked = isinstance(error, HTTPError) and error.code in (403, 429)
+                        if isinstance(error, HTTPError):
+                            error.close()
                     missing = check.status == "incomplete"
                     if not missing:
                         records.extend(current)
@@ -191,17 +193,28 @@ class BaseCrawler(ABC):
         self, *, bucket: str | None = None, output: Path | None = None, print_json: bool = False,
     ) -> list[Listing]:
         self.check_cancelled()
+        if bucket:
+            validate_s3_upload()
         self.checks = {transaction: CrawlCheck() for transaction in self.transactions}
         now = datetime.now(UTC)
         run_id = uuid4().hex
         records = self.crawl_with_retries(now, run_id)
         self.check_cancelled()
-        complete = all(check.status != "incomplete" for check in self.checks.values())
+        finished_statuses = {"completed", "limited"}
+        complete = all(check.status in finished_statuses for check in self.checks.values())
+        if not complete:
+            completed_groups = [transaction for transaction, check in self.checks.items() if check.status in finished_statuses]
+            incomplete_groups = [transaction for transaction in self.transactions if transaction not in completed_groups]
+            print(
+                f"WARNING: {self.name} crawl incomplete. Completed groups: {','.join(completed_groups) or 'none'}. "
+                f"Incomplete groups: {','.join(incomplete_groups)}. Available records: {len(records)}.",
+                file=sys.stderr, flush=True,
+            )
         if not (output or bucket or print_json):
             if not complete:
                 raise ValueError(f"{self.name} group check failed. Review crawl errors and pagination.")
             return records
-        uploaded_transactions = [transaction for transaction, check in self.checks.items() if check.status != "incomplete"]
+        uploaded_transactions = [transaction for transaction, check in self.checks.items() if check.status in finished_statuses]
         content = serialize_listings(records) if uploaded_transactions else b""
 
         if output is not None and uploaded_transactions:
@@ -213,7 +226,15 @@ class BaseCrawler(ABC):
             key = f"raw/{self.source}/date={vietnam_date(now)}/{filename}"
             print(f"Uploading {len(records)} {self.name} listings to S3.", file=sys.stderr, flush=True)
             try:
-                uri = upload_json(bucket, key, content)
+                status = "incomplete" if not complete else (
+                    "limited" if any(check.status == "limited" for check in self.checks.values()) else "completed"
+                )
+                uri = upload_json(bucket, key, content, metadata={
+                    "crawl-status": status,
+                    "crawl-requested": ",".join(self.transactions),
+                    "crawl-completed": ",".join(uploaded_transactions),
+                    "crawl-run-id": run_id,
+                })
             except S3UploadError as error:
                 raise S3UploadError(f"S3 upload to s3://{bucket}/{key} failed: {error}") from error
             print(f"Uploaded {len(records)} {self.name} listings to {uri}.", file=sys.stderr)

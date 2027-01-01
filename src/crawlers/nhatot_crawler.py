@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from itertools import count
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -16,7 +17,7 @@ from configs.settings import load_settings
 from src.crawlers.base_crawler import BaseCrawler
 from src.crawlers.raw_listing import CrawlTransaction, Listing, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
-from src.utils.listing_utils import USER_AGENT, VIETNAM_TIMEZONE, fetch_with_retry, vietnam_date
+from src.utils.listing_utils import USER_AGENT, VIETNAM_TIMEZONE, fetch_with_retry, total_listing_price, vietnam_date
 from src.utils.location_utils import normalize_province
 
 
@@ -70,7 +71,12 @@ def fetch_listings(
     payload = fetch_json(f"{LISTINGS_URL}?{urlencode(filters)}", wait=wait)
     if not isinstance(payload, dict) or not isinstance(payload.get("ads"), list):
         raise ValueError(f"Expected a Nha Tot ads list at offset {offset}.")
-    return payload["ads"], payload.get("total")
+    total = payload.get("total")
+    if total is not None and (type(total) is not int or total < 0):
+        raise ValueError(f"Nha Tot returned an invalid total at offset {offset}.")
+    if total == 0 and payload["ads"]:
+        raise ValueError(f"Nha Tot returned listings with a zero total at offset {offset}.")
+    return payload["ads"], total
 
 
 def validate_ads(ads: list[dict], transaction: Transaction, category: int, price_range: PriceRange | None) -> None:
@@ -97,6 +103,16 @@ def publication_date(timestamp_ms: int | None) -> str | None:
         return None
 
 
+def listing_price(ad: dict, transaction: Transaction) -> int | Literal["Thỏa thuận"] | None:
+    raw_price = ad.get("price") if type(ad.get("price")) is int else None
+    display = ad.get("price_string") or ""
+    if display:
+        price = total_listing_price(display, transaction, area=ad.get("size"), total_price=raw_price)
+        if price is not None or "/" in display:
+            return price
+    return raw_price
+
+
 def build_listing(
     ad: dict, scraped_at: str, crawl_run_id: str, transaction: Transaction = "sale"
 ) -> RawListing:
@@ -113,13 +129,16 @@ def build_listing(
         "description": ad.get("body"),
         "transaction_type": transaction,
         "property_type": PROPERTY_TYPES.get(str(ad.get("category")), "other"),
-        "price": ad.get("price"),
+        "price": listing_price(ad, transaction),
         "area": ad.get("size"),
         "bedrooms": ad.get("rooms"),
         "province": normalize_province(ad.get("region_name_v3")) or normalize_province(ad.get("region_name")),
         "district": None if ad.get("ward_name_v3") else ad.get("area_name"),
         "ward": ad.get("ward_name_v3") or ad.get("ward_name") or ad.get("sub_area_name"),
         "address": ad.get("address"),
+        "address_system": "current" if ad.get("ward_name_v3") else (
+            "legacy" if ad.get("area_name") and (ad.get("ward_name") or ad.get("sub_area_name")) else None
+        ),
         "published_date": publication_date(ad.get("orig_list_time")),
         "scraped_at": scraped_at,
         "crawl_run_id": crawl_run_id,
@@ -152,6 +171,8 @@ def iter_ads(
         if on_page is not None:
             on_page(type(total) is int and total == 0)
         if not ads:
+            if offset == 0 and total != 0:
+                raise ValueError("Nha Tot returned an empty first page without confirming zero listings.")
             return
 
         validate_ads(ads, transaction, category, price_range)
@@ -190,9 +211,7 @@ class NhaTotCrawler(BaseCrawler):
             self.page_size, 0, transaction, category=category, price_range=price_range, wait=self.wait_before_request,
         )
         validate_ads(ads, transaction, category, price_range)
-        if total != REPORTED_TOTAL_LIMIT:
-            if not ads and total is None:
-                total = 0
+        if total is None or total < REPORTED_TOTAL_LIMIT:
             yield category, price_range, (ads, total)
             return
         self.record_page(transaction)

@@ -18,6 +18,7 @@ class RawListing(TypedDict):
     district: str | None
     ward: str | None
     address: str | None
+    address_system: Literal["current", "legacy"] | None
     published_date: str | None
     scraped_at: str
     crawl_run_id: str

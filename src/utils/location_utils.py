@@ -59,3 +59,20 @@ def normalize_province(value: str | None) -> str | None:
     if not isinstance(value, str):
         return None
     return PROVINCE_ALIASES.get(province_key(value))
+
+
+def normalize_admin(value: object, kind: str) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = re.sub(r"\s+", " ", unicodedata.normalize("NFC", value)).strip()
+    prefixes = {
+        "ward": ((r"phường\s+|p\.\s*|p\s+", "Phường "), (r"xã\s+|x\.\s*|x\s+", "Xã "),
+                 (r"thị trấn\s+|tt\.\s*", "Thị trấn "), (r"đặc khu\s+", "Đặc khu ")),
+        "district": ((r"quận\s+|q\.\s*|q\s+", "Quận "), (r"huyện\s+|h\.\s*|h\s+", "Huyện "),
+                     (r"thị xã\s+|tx\.\s*", "Thị xã "), (r"thành phố\s+|tp\.\s*|tp\s+", "Thành phố ")),
+    }
+    for pattern, label in prefixes.get(kind, ()):
+        if match := re.match(rf"^(?:{pattern})(.+)$", value, re.IGNORECASE):
+            name = re.sub(r"\s*\((?:cũ|mới)\)\s*$", "", match[1], flags=re.IGNORECASE).strip()
+            return label + name if name else None
+    return None
