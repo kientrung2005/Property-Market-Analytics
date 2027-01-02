@@ -4,7 +4,7 @@ import re
 import sys
 from collections.abc import Callable, Iterator
 from datetime import datetime
-from itertools import count, islice
+from itertools import count
 from math import ceil
 from pathlib import Path
 from time import sleep
@@ -18,7 +18,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from configs.settings import load_settings
-from src.crawlers.base_crawler import BaseCrawler
+from src.crawlers.base_crawler import BaseCrawler, PartialCrawlError
 from src.crawlers.raw_listing import CrawlTransaction, Listing, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
 from src.utils.listing_utils import REQUEST_RETRIES, area_from_display, fetch_html, is_negotiable_price, price_units, total_listing_price, vietnam_date
@@ -241,13 +241,17 @@ class MuabanCrawler(BaseCrawler):
         group = payload["props"]["pageProps"].get("classified")
         if not isinstance(group, dict) or not isinstance(group.get("items"), list):
             raise ValueError(f"Muaban.net returned no listing array at {url}.")
+        if group["items"] and group.get("total") == 0:
+            raise ValueError(f"Muaban.net returned listings in an allegedly empty group at {url}.")
+        if not group["items"] and type(group.get("total")) is int and group["total"] > (number - 1) * LISTINGS_PER_PAGE:
+            raise ValueError(f"Muaban.net returned an unexpected empty page at {url}.")
         return payload
 
-    def iter_listing_pages(self, transaction: Transaction) -> Iterator[tuple[int, str, dict]]:
+    def iter_listing_pages(self, transaction: Transaction) -> Iterator[tuple[int, str, dict | None]]:
         section = SECTIONS[transaction][0]
         root_url = BASE_URL + section
         first_url = root_url + (f"?page={self.start_page}" if self.start_page > 1 else "")
-        first = self.load_page(first_url, self.start_page)
+        first = self.load_listing_page(lambda: self.load_page(first_url, self.start_page), first_url)
         root_total = first["props"]["pageProps"]["classified"].get("total")
         self.checks[transaction].empty_result = type(root_total) is int and root_total == 0
         full_crawl = (
@@ -255,7 +259,7 @@ class MuabanCrawler(BaseCrawler):
             and (self.limit is None or self.limit > SEARCH_WINDOW)
         )
 
-        def pages(url: str, first_payload: dict, ancestors: frozenset[str]) -> Iterator[tuple[int, str, dict]]:
+        def pages(url: str, first_payload: dict, ancestors: frozenset[str]) -> Iterator[tuple[int, str, dict | None]]:
             props = first_payload["props"]["pageProps"]
             total = props["classified"].get("total")
             total = total if type(total) is int and total >= 0 else None
@@ -290,12 +294,13 @@ class MuabanCrawler(BaseCrawler):
                         continue
                     visited.add(child_url)
                     try:
-                        payload = self.load_page(child_url, 1)
+                        payload = self.load_listing_page(lambda: self.load_page(child_url, 1), child_url)
                     except HTTPError as error:
                         if error.code not in (404, 410):
                             raise
                         code = error.code
                         error.close()
+                        self.checks[transaction].skipped_pages += 1
                         print(
                             f"Warning: skipping unavailable Muaban.net area link "
                             f"(HTTP {code}): {child_url}.", file=sys.stderr, flush=True,
@@ -321,14 +326,17 @@ class MuabanCrawler(BaseCrawler):
                 end_page = min(end_page, last_page) if end_page is not None else last_page
             numbers = count(self.start_page + 1) if end_page is None else range(self.start_page + 1, end_page + 1)
 
-            def load(number: int) -> tuple[int, str, dict]:
+            def load(number: int) -> tuple[int, str, dict | None]:
                 page_url = url + f"?page={number}"
-                return number, page_url, self.load_page(page_url, number)
+                payload = self.load_listing_page(
+                    lambda: self.load_page(page_url, number), page_url, skip_unavailable=end_page is not None,
+                )
+                return number, page_url, payload
 
             results = self.iter_parallel(numbers, load) if self.workers > 1 and total is not None else map(load, numbers)
             for number, page_url, payload in results:
                 yield number, page_url, payload
-                if not payload["props"]["pageProps"]["classified"]["items"]:
+                if payload is not None and not payload["props"]["pageProps"]["classified"]["items"]:
                     return
 
         yield from pages(root_url, first, frozenset({root_url}))
@@ -344,60 +352,105 @@ class MuabanCrawler(BaseCrawler):
         _, subcategory = SECTIONS[transaction]
         seen: set[str] = set()
         seen_pages: dict[str, set[frozenset[str]]] = {}
+        partition_filters: dict[str, dict] = {}
         records: list[Listing] = []
         scraped_at = now.isoformat()
 
-        def listing_links(items: list[dict]) -> Iterator[tuple[dict, str]]:
-            for item in items:
-                if not isinstance(item, dict) or (item.get("category_id"), item.get("subcategory_id")) != (33, subcategory):
-                    continue
-                listing_id = str(item.get("id") or "")
-                link = urljoin(BASE_URL, clean_text(item.get("url")) or "")
-                location = urlsplit(link)
-                match = LISTING_ID.search(location.path)
-                if (
-                    location.hostname not in HOSTS or location.scheme != "https"
-                    or not location.path.startswith("/bat-dong-san/") or not match or match[1] != listing_id
-                ):
-                    raise ValueError(f"Muaban.net returned an invalid listing URL for ad {listing_id}.")
-                if listing_id not in seen:
-                    seen.add(listing_id)
-                    yield item, link
-
-        for page_number, page_url, payload in self.iter_listing_pages(transaction):
-            self.check_cancelled()
+        def validate_partition(payload: dict, page_url: str) -> None:
+            filters = payload["props"]["pageProps"].get("filterResult", {}).get("filters", {})
+            geographic = {key: value["id"] for key, value in filters.items() if key in ("city_id", "district_id", "ward_id")}
             partition = urlsplit(page_url).path
-            partition_pages = seen_pages.setdefault(partition, set())
-            for attempt in range(REQUEST_RETRIES + 1):
-                group = payload["props"]["pageProps"]["classified"]
-                items = group["items"]
-                eligible = [
-                    item for item in items if isinstance(item, dict)
-                    and (item.get("category_id"), item.get("subcategory_id")) == (33, subcategory)
-                ]
-                if items and not eligible:
-                    raise ValueError(f"Muaban.net returned no eligible {transaction} listings at {page_url}.")
-                page_ids = frozenset(str(item.get("id") or "") for item in eligible)
-                if not items or page_ids not in partition_pages:
-                    break
-                if attempt == REQUEST_RETRIES:
-                    raise ValueError(f"Muaban.net repeated {transaction} page {page_number} after {attempt + 1} loads at {page_url}.")
-                print(f"Retrying repeated Muaban.net {transaction} page {page_number}, attempt {attempt + 2}/3.", file=sys.stderr, flush=True)
-                payload = self.load_page(page_url, page_number)
-            self.record_page(transaction)
-            if not items:
-                continue
-            partition_pages.add(page_ids)
-            remaining = self.limit - len(records) if self.limit is not None else None
-            candidates = listing_links(items)
-            records.extend(islice((
-                build_listing(item, link, transaction, scraped_at, run_id)
-                for item, link in candidates
-            ), remaining))
-            if self.limit is not None and len(records) == self.limit:
-                break
-        else:
+            expected = partition_filters.setdefault(partition, geographic)
+            if geographic != expected:
+                raise ValueError(f"Muaban.net changed the requested location filters at {page_url}.")
+
+        def build(reference: str, item: dict) -> Listing:
+            if not isinstance(item, dict) or (item.get("category_id"), item.get("subcategory_id")) != (33, subcategory):
+                raise ValueError("Listing has an unexpected category or transaction.")
+            listing_id = str(item.get("id") or "")
+            link = urljoin(BASE_URL, clean_text(item.get("url")) or "")
+            location = urlsplit(link)
+            match = LISTING_ID.search(location.path)
+            if (
+                listing_id != reference or location.hostname not in HOSTS or location.scheme != "https"
+                or not location.path.startswith("/bat-dong-san/") or not match or match[1] != listing_id
+            ):
+                raise ValueError(f"Muaban.net returned an invalid listing identity or URL for ad {reference}.")
+            return build_listing(item, link, transaction, scraped_at, run_id)
+
+        try:
+            for page_number, page_url, payload in self.iter_listing_pages(transaction):
+                self.check_cancelled()
+                if payload is None:
+                    self.record_page(transaction)
+                    self.checks[transaction].skipped_pages += 1
+                    continue
+                partition = urlsplit(page_url).path
+                partition_pages = seen_pages.setdefault(partition, set())
+                for attempt in range(REQUEST_RETRIES + 1):
+                    validate_partition(payload, page_url)
+                    items = payload["props"]["pageProps"]["classified"]["items"]
+                    eligible = [
+                        item for item in items if isinstance(item, dict)
+                        and (item.get("category_id"), item.get("subcategory_id")) == (33, subcategory)
+                    ]
+                    if items and not eligible:
+                        raise ValueError(f"Muaban.net returned no eligible {transaction} listings at {page_url}.")
+                    page_ids = frozenset(str(item.get("id") or "") for item in eligible)
+                    if not items or page_ids not in partition_pages:
+                        break
+                    if attempt == REQUEST_RETRIES:
+                        raise ValueError(f"Muaban.net repeated {transaction} page {page_number} after {attempt + 1} loads at {page_url}.")
+                    print(f"Retrying repeated Muaban.net {transaction} page {page_number}, attempt {attempt + 2}/3.", file=sys.stderr, flush=True)
+                    payload = self.load_listing_page(lambda: self.load_page(page_url, page_number), page_url)
+                self.record_page(transaction)
+                if not items:
+                    continue
+                partition_pages.add(page_ids)
+                entries = []
+                for index, item in enumerate(items):
+                    if isinstance(item, dict):
+                        if (item.get("category_id"), item.get("subcategory_id")) != (33, subcategory):
+                            continue
+                        reference = str(item.get("id") or "")
+                        if not reference:
+                            try:
+                                match = LISTING_ID.search(urlsplit(clean_text(item.get("url")) or "").path)
+                            except ValueError:
+                                match = None
+                            reference = match[1] if match else f"unknown-{index}"
+                    else:
+                        reference = f"unknown-{index}"
+                    if reference not in seen:
+                        entries.append((reference, item))
+                refreshed: dict[int, dict | None] = {}
+
+                def reload(reference: str, attempt: int) -> dict | None:
+                    if attempt not in refreshed:
+                        refreshed[attempt] = self.load_listing_page(
+                            lambda: self.load_page(page_url, page_number), page_url, skip_unavailable=True,
+                        )
+                    page = refreshed[attempt]
+                    if page is None:
+                        return None
+                    validate_partition(page, page_url)
+                    return next((item for item in page["props"]["pageProps"]["classified"]["items"]
+                                 if isinstance(item, dict) and str(item.get("id") or "") == reference), None)
+
+                for record in self.iter_listing_records(transaction, entries, build, reload, page_url=page_url):
+                    identifier = record["source_listing_id"]
+                    if identifier in seen:
+                        continue
+                    seen.add(identifier)
+                    records.append(record)
+                    if self.limit is not None and len(records) == self.limit:
+                        return records
             self.checks[transaction].pagination_finished = True
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
+            cause = error if isinstance(error, (OSError, ValueError)) else ValueError(f"Invalid Muaban.net page data: {error}")
+            raise PartialCrawlError(cause, records) from error
 
         return records
 

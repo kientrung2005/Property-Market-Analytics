@@ -7,6 +7,7 @@ from datetime import datetime
 from itertools import count
 from pathlib import Path
 from typing import Literal
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -14,10 +15,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from configs.settings import load_settings
-from src.crawlers.base_crawler import BaseCrawler
+from src.crawlers.base_crawler import BaseCrawler, PartialCrawlError
 from src.crawlers.raw_listing import CrawlTransaction, Listing, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
-from src.utils.listing_utils import USER_AGENT, VIETNAM_TIMEZONE, fetch_with_retry, total_listing_price, vietnam_date
+from src.utils.listing_utils import REQUEST_RETRIES, USER_AGENT, VIETNAM_TIMEZONE, fetch_with_retry, total_listing_price, vietnam_date
 from src.utils.location_utils import normalize_province
 
 
@@ -77,6 +78,58 @@ def fetch_listings(
     if total == 0 and payload["ads"]:
         raise ValueError(f"Nha Tot returned listings with a zero total at offset {offset}.")
     return payload["ads"], total
+
+
+def fetch_batch(
+    page_size: int, offset: int, transaction: Transaction, *, category: int = REAL_ESTATE_CATEGORY,
+    price_range: PriceRange | None = None, wait: Callable[[float], None] = time.sleep,
+) -> tuple[list[dict], int | None, int]:
+    for attempt in range(REQUEST_RETRIES + 1 if page_size == 1 else 1):
+        try:
+            ads, total = fetch_listings(page_size, offset, transaction, category=category, price_range=price_range, wait=wait)
+            return ads, total, 0
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            try:
+                payload = json.loads(error.read(16_384))
+                message = payload.get("message", "") if isinstance(payload, dict) else ""
+            except (ValueError, OSError):
+                message = ""
+            error.close()
+            prefix = f"entity not found - param value label not found, key: {TRANSACTION_CODES[transaction]}."
+            if not isinstance(message, str) or not message.startswith(prefix):
+                raise
+            label_category = message[len(prefix):].partition(".")[0]
+            if label_category not in PROPERTY_TYPES or (category != REAL_ESTATE_CATEGORY and label_category != str(category)):
+                raise
+            if page_size == 1:
+                if attempt < REQUEST_RETRIES:
+                    print(
+                        f"Retrying unreadable Nha Tot {transaction} entry at category {category}, "
+                        f"price {price_range}, offset {offset}, attempt {attempt + 2}/3.",
+                        file=sys.stderr, flush=True,
+                    )
+                    continue
+                print(
+                    f"WARNING: Skipping unreadable Nha Tot {transaction} entry at category {category}, "
+                    f"price {price_range}, offset {offset} after {attempt + 1} loads: {message}.",
+                    file=sys.stderr, flush=True,
+                )
+                return [], None, 1
+            print(
+                f"Splitting failed Nha Tot {transaction} batch at category {category}, "
+                f"price {price_range}, offset {offset}, size {page_size}: {message}.",
+                file=sys.stderr, flush=True,
+            )
+    left_size = page_size // 2
+    left, left_total, left_skipped = fetch_batch(
+        left_size, offset, transaction, category=category, price_range=price_range, wait=wait,
+    )
+    right, right_total, right_skipped = fetch_batch(
+        page_size - left_size, offset + left_size, transaction, category=category, price_range=price_range, wait=wait,
+    )
+    return left + right, right_total if right_total is not None else left_total, left_skipped + right_skipped
 
 
 def validate_ads(ads: list[dict], transaction: Transaction, category: int, price_range: PriceRange | None) -> None:
@@ -151,8 +204,9 @@ def iter_ads(
     transaction: Transaction,
     *, wait: Callable[[float], None] = time.sleep,
     on_page: Callable[[bool], None] | None = None,
+    on_skipped: Callable[[int], None] | None = None,
     category: int = REAL_ESTATE_CATEGORY, price_range: PriceRange | None = None,
-    first_page: tuple[list[dict], int | None] | None = None,
+    first_page: tuple[list[dict], int | None, int] | None = None,
 ) -> Iterator[dict]:
     offset = 0
     seen_pages: set[frozenset[str]] = set()
@@ -162,28 +216,29 @@ def iter_ads(
         if pages is not None:
             print(f"Reading Nha Tot {transaction} page {page_number}/{pages}.", file=sys.stderr, flush=True)
         if first_page is not None:
-            ads, total = first_page
+            ads, total, skipped = first_page
             first_page = None
         else:
-            ads, total = fetch_listings(
+            ads, total, skipped = fetch_batch(
                 page_size, offset, transaction, category=category, price_range=price_range, wait=wait,
             )
         if on_page is not None:
             on_page(type(total) is int and total == 0)
-        if not ads:
+        if on_skipped is not None and skipped:
+            on_skipped(skipped)
+        if not ads and not skipped:
             if offset == 0 and total != 0:
                 raise ValueError("Nha Tot returned an empty first page without confirming zero listings.")
             return
 
-        validate_ads(ads, transaction, category, price_range)
-        listing_ids = {str(ad["list_id"]) for ad in ads}
-
-        page_ids = frozenset(listing_ids)
-        if page_ids in seen_pages:
-            raise ValueError(f"Nha Tot repeated a {transaction} page at offset {offset}.")
-        seen_pages.add(page_ids)
-        yield from ads
-        offset += len(ads)
+        if ads:
+            validate_ads(ads, transaction, category, price_range)
+            page_ids = frozenset(str(ad["list_id"]) for ad in ads)
+            if page_ids in seen_pages:
+                raise ValueError(f"Nha Tot repeated a {transaction} page at offset {offset}.")
+            seen_pages.add(page_ids)
+            yield from ads
+        offset += len(ads) + skipped
         if type(total) is int and 0 <= total < REPORTED_TOTAL_LIMIT and offset >= total:
             return
 
@@ -206,13 +261,13 @@ class NhaTotCrawler(BaseCrawler):
 
     def iter_queries(
         self, transaction: Transaction, category: int, price_range: PriceRange | None = None,
-    ) -> Iterator[tuple[int, PriceRange | None, tuple[list[dict], int | None]]]:
-        ads, total = fetch_listings(
+    ) -> Iterator[tuple[int, PriceRange | None, tuple[list[dict], int | None, int]]]:
+        ads, total, skipped = fetch_batch(
             self.page_size, 0, transaction, category=category, price_range=price_range, wait=self.wait_before_request,
         )
         validate_ads(ads, transaction, category, price_range)
         if total is None or total < REPORTED_TOTAL_LIMIT:
-            yield category, price_range, (ads, total)
+            yield category, price_range, (ads, total, skipped)
             return
         self.record_page(transaction)
         prices = sorted(ad["price"] for ad in ads if type(ad.get("price")) is int and ad["price"] >= 0)
@@ -234,10 +289,14 @@ class NhaTotCrawler(BaseCrawler):
         def record_page(empty: bool) -> None:
             self.record_page(transaction, empty=empty)
 
+        def record_skipped(count: int) -> None:
+            self.checks[transaction].skipped += count
+
         def all_ads() -> Iterator[dict]:
             if self.pages is not None or (self.limit is not None and self.limit <= SEARCH_WINDOW):
                 yield from iter_ads(
                     self.pages, self.page_size, transaction, wait=self.wait_before_request, on_page=record_page,
+                    on_skipped=record_skipped,
                 )
                 return
             for category in CATEGORY_IDS[transaction]:
@@ -245,7 +304,7 @@ class NhaTotCrawler(BaseCrawler):
                     print(f"Reading Nha Tot {transaction} category {query_category}, price {price_range}.", file=sys.stderr, flush=True)
                     yield from iter_ads(
                         None, self.page_size, transaction, wait=self.wait_before_request, on_page=record_page,
-                        category=query_category, price_range=price_range, first_page=first_page,
+                        on_skipped=record_skipped, category=query_category, price_range=price_range, first_page=first_page,
                     )
 
         ads = all_ads()
@@ -266,12 +325,17 @@ class NhaTotCrawler(BaseCrawler):
 
         def summarize_transaction(transaction: Transaction) -> list[Listing]:
             records = []
-            for ad in self.iter_transaction_ads(transaction, set()):
-                record = build_listing(ad, scraped_at, run_id, transaction)
-                if not record["address"]:
-                    parts = (ad.get("street_name"), record["ward"], record["district"], record["province"])
-                    record["address"] = ", ".join(dict.fromkeys(part.strip() for part in parts if part and part.strip())) or None
-                records.append(record)
+            try:
+                for ad in self.iter_transaction_ads(transaction, set()):
+                    record = build_listing(ad, scraped_at, run_id, transaction)
+                    if not record["address"]:
+                        parts = (ad.get("street_name"), record["ward"], record["district"], record["province"])
+                        record["address"] = ", ".join(dict.fromkeys(part.strip() for part in parts if part and part.strip())) or None
+                    records.append(record)
+            except InterruptedError:
+                raise
+            except (OSError, ValueError) as error:
+                raise PartialCrawlError(error, records) from error
             return records
 
         seen: dict[str, Listing] = {}

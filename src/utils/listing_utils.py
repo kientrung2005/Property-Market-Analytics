@@ -113,10 +113,24 @@ def price_units(display: str) -> list[str]:
             for unit in label.split("/")[1:]]
 
 
+def normalize_money_text(value: str) -> str:
+    content = unicodedata.normalize("NFC", value).casefold().replace("\u00a0", " ")
+    content = re.sub(r"(?<=\d)\s*(?:tỷ|tỉ|ty)\s*[đd](?:ồng)?(?=\W|$)", " tỷ", content)
+    content = re.sub(r"(?<=\d)\s*(?:tỉ|ty)(?=\W|\d|$)", " tỷ", content)
+    content = re.sub(r"(?<=\d)\s*tr(?=\W|\d|$)", " triệu", content)
+    content = re.sub(r"\b(tỷ|tỉ|triệu|nghìn|ngàn)\s*đ(?:ồng)?(?=\W|$)", r"\1", content)
+    content = re.sub(r"(?<=[^\d]),(?=\d)", ", ", content)
+    return re.sub(
+        r"(?<![\w.,])(\d+)[ \t]*(tỷ|triệu)[ \t]*(\d{1,3})(?=\W|$)"
+        r"(?![.,\w]|[ \t]*(?:tỷ|triệu|nghìn|ngàn|m2|m²|ha|phòng|pn|wc|tầng|lầu|tháng|năm|ngày|tuần|mặt|hầm|chỗ)\b)",
+        r"\1.\3 \2", content,
+    )
+
+
 def total_listing_price(
     display: str, transaction: str, *, area: object = None, total_price: int | None = None,
 ) -> int | Literal["Thỏa thuận"] | None:
-    label = unicodedata.normalize("NFC", display).casefold().replace("\u00a0", " ").strip()
+    label = normalize_money_text(display).strip()
     if is_negotiable_price(label):
         return "Thỏa thuận"
     parts = label.split("/")
@@ -135,11 +149,13 @@ def total_listing_price(
     if not matches or re.sub(pattern, "", amount).strip():
         return None
     value = Decimal(0)
+    grouped_value = Decimal(0)
     precision = None
     for number, currency in matches:
         try:
             amount_value = decimal_number(number, group_thousands=currencies[currency] == 1)
             value += amount_value * currencies[currency]
+            grouped_value += decimal_number(number, group_thousands=True) * currencies[currency]
             step = Decimal(currencies[currency]) * Decimal(10) ** amount_value.as_tuple().exponent
             precision = min(precision, step) if precision is not None else step
         except (ValueError, InvalidOperation):
@@ -152,6 +168,8 @@ def total_listing_price(
             return None
         value = (value * size).to_integral_value(rounding=ROUND_HALF_UP)
     elif type(total_price) is int and total_price > 0 and precision is not None:
+        if grouped_value != value and grouped_value == total_price:
+            return total_price
         precise_value = Decimal(total_price) / precision
         # Sources can either round or truncate the displayed amount.
         if any(precise_value.to_integral_value(rounding=mode) == value / precision

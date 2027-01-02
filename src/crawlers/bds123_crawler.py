@@ -4,7 +4,7 @@ import re
 import sys
 from collections.abc import Callable, Iterator
 from datetime import datetime
-from itertools import count, islice
+from itertools import count
 from math import ceil, isfinite
 from pathlib import Path
 from time import sleep
@@ -17,10 +17,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from configs.settings import load_settings
-from src.crawlers.base_crawler import BaseCrawler
+from src.crawlers.base_crawler import BaseCrawler, PartialCrawlError
 from src.crawlers.raw_listing import CrawlTransaction, Listing, RawListing, Transaction
 from src.storage.s3_client import S3UploadError
-from src.utils.listing_utils import area_from_display, fetch_html, price_units, total_listing_price, vietnam_date
+from src.utils.listing_utils import REQUEST_RETRIES, area_from_display, fetch_html, normalize_money_text, price_units, total_listing_price, vietnam_date
 from src.utils.location_utils import normalize_admin, normalize_province
 
 
@@ -29,7 +29,7 @@ HOSTS = {"bds123.vn", "www.bds123.vn"}
 LISTINGS_PER_PAGE = 20
 SECTIONS: dict[Transaction, str] = {"sale": "/mua-ban-nha-dat.html", "rent": "/cho-thue-nha-dat.html"}
 LISTING_ID = re.compile(r"-pr(\d+)\.html$")
-MONEY = r"\d+(?:[.,]\d+)*\s*(?:tỷ|tỉ|triệu|nghìn|ngàn|đồng|vnd|đ)(?!\w)"
+MONEY = r"\d+(?:[.,]\d+)*\s*(?:(?:tỷ|tỉ|triệu|nghìn|ngàn)(?:\s*đ(?:ồng)?)?|đồng|vnd|đ)(?!\w)"
 TEXT_PRICE = re.compile(rf"(?<![\w.,]){MONEY}(?:\s*{MONEY})*", re.IGNORECASE)
 PRICE_LABEL = re.compile(r"(?:giá(?:\s+(?:bán|thuê))?|bán|cho thuê)\s*(?:(?:chỉ|còn|là|với)\s*)*[:=]?\s*$", re.IGNORECASE)
 OTHER_PRICE = re.compile(r"(?:giảm|chiết khấu|nội thất|đặt cọc|dòng tiền|thu nhập|doanh thu|lợi nhuận|tặng|vay|trả trước|trả góp)[^,;.!?\n]{0,40}$", re.IGNORECASE)
@@ -70,13 +70,16 @@ def offer_price(offer: dict | None) -> int | None:
 
 
 def text_prices(content: str | None, transaction: Transaction, *, labelled: bool = False) -> set[int]:
+    content = normalize_money_text(content or "")
     candidates = set()
     for match in TEXT_PRICE.finditer(content or ""):
         prefix, suffix = content[:match.start()], content[match.end():]
         if transaction == "rent":
-            suffix = re.sub(r"^\s*/\s*(?:1\s*)?tháng\b", "", suffix, flags=re.IGNORECASE)
+            suffix = re.sub(r"^\s*/\s*(?:1\s*)?(?:tháng|th)\b", "", suffix, flags=re.IGNORECASE)
+        area_follows = re.match(r"^\s*\d+(?:[.,]\d+)*\s*m\s*(?:²|2|\^\s*2)(?!\w)", suffix)
         # Unit prices, ranges and unfinished amounts cannot confirm a total price.
-        if (re.match(r"\s*(?:/|[-–]|đến\b|tới\b|mỗi\b|trên\b|m[²2]|m\^2|\d)", suffix, re.IGNORECASE)
+        if (re.match(r"\s*(?:/|[-–]|đến\b|tới\b|mỗi\b|trên\b|m[²2]|m\^2)", suffix, re.IGNORECASE)
+                or (re.match(r"\s*\d", suffix) and not area_follows)
                 or re.search(r"(?:[-–]|\bđến|\btới)\s*$", prefix, re.IGNORECASE)
                 or re.search(r"\b(?:từ|khoảng|trên|dưới|hơn|gần|nhỉnh|tầm)\s*$", prefix, re.IGNORECASE)
                 or OTHER_PRICE.search(prefix)):
@@ -94,13 +97,19 @@ def price_from_display(
     *, title: str | None = None, description: str | None = None,
 ) -> int | Literal["Thỏa thuận"] | None:
     price = total_listing_price(display, transaction, area=area, total_price=structured_price)
-    if type(price) is not int or "m2" in price_units(display):
+    if type(price) is not int:
         return price
     candidates = text_prices(title, transaction) | text_prices(description, transaction, labelled=True)
+    if "m2" in price_units(display):
+        if transaction == "rent" and len(candidates) == 1 and isinstance(area, (int, float)) and area > 1:
+            confirmed = next(iter(candidates))
+            if price == confirmed * area:
+                return confirmed
+        return price
     for confirmed in candidates:
         # Recover exact thousand/million/billion scale errors, without guessing a multiplier.
-        if any(price == confirmed * scale or confirmed == price * scale for scale in (1000, 10**6, 10**9)):
-            return confirmed if len(candidates) == 1 else None
+        if any(price == confirmed * 10**power or confirmed == price * 10**power for power in range(3, 10)):
+            return confirmed if len(candidates) == 1 else price
     return price
 
 
@@ -119,7 +128,10 @@ def list_metadata(page: BeautifulSoup) -> dict[str, dict]:
             offer = item.get("offers") if isinstance(item, dict) else None
             link = offer.get("url") if isinstance(offer, dict) else None
             if isinstance(link, str):
-                url = urlsplit(urljoin(BASE_URL, link))
+                try:
+                    url = urlsplit(urljoin(BASE_URL, link))
+                except ValueError:
+                    continue
                 if url.hostname in HOSTS and (match := LISTING_ID.search(url.path)):
                     listings[match[1]] = item
     return listings
@@ -214,14 +226,17 @@ class Bds123Crawler(BaseCrawler):
         self.pages = pages
         self.limit = limit
 
-    def iter_listing_pages(self, transaction: Transaction) -> Iterator[tuple[int, BeautifulSoup]]:
+    def iter_listing_pages(self, transaction: Transaction) -> Iterator[tuple[int, BeautifulSoup | None]]:
         section = SECTIONS[transaction]
 
-        def load_page(number: int) -> tuple[int, BeautifulSoup]:
+        def load_page(number: int, *, skip_unavailable: bool = False) -> tuple[int, BeautifulSoup | None]:
             self.check_cancelled()
             print(f"Reading BDS123 {transaction} page {number}.", file=sys.stderr, flush=True)
             url = BASE_URL + section + (f"?page={number}" if number > 1 else "")
-            return number, fetch_page(url, self.wait_before_request, interval=1)
+            page = self.load_listing_page(
+                lambda: fetch_page(url, self.wait_before_request, interval=1), url, skip_unavailable=skip_unavailable,
+            )
+            return number, page
 
         first_number, first_page = load_page(self.start_page)
         heading = text(first_page.select_one("h2.box-title")) or ""
@@ -235,10 +250,17 @@ class Bds123Crawler(BaseCrawler):
             last_page = max(self.start_page, ceil(total / LISTINGS_PER_PAGE))
             end_page = min(end_page, last_page) if end_page is not None else last_page
         numbers = count(self.start_page + 1) if end_page is None else range(self.start_page + 1, end_page + 1)
+        load = lambda number: load_page(number, skip_unavailable=end_page is not None)
+        last_missing = False
         if self.workers > 1 and total is not None:
-            yield from self.iter_parallel(numbers, load_page)
+            results = self.iter_parallel(numbers, load)
         else:
-            for number in numbers:
+            results = map(load, numbers)
+        for number, page in results:
+            last_missing = page is None
+            yield number, page
+        if self.pages is None and end_page is not None and not last_missing:
+            for number in count(end_page + 1):
                 yield load_page(number)
 
     def crawl(self, now: datetime, run_id: str) -> list[Listing]:
@@ -252,51 +274,105 @@ class Bds123Crawler(BaseCrawler):
         section = SECTIONS[transaction]
         records: list[Listing] = []
         seen: set[str] = set()
+        seen_pages: set[frozenset[str]] = set()
         scraped_at = now.isoformat()
 
-        for page_number, page in self.iter_listing_pages(transaction):
-            self.check_cancelled()
-            page_url = BASE_URL + section + (f"?page={page_number}" if page_number > 1 else "")
-            heading = text(page.select_one("h2.box-title")) or ""
-            expected = "tin bán nhà đất" if transaction == "sale" else "tin cho thuê nhà đất"
-            if expected not in heading.casefold():
-                raise ValueError(f"BDS123 returned an unexpected listing page at {page_url}.")
-            total_match = re.match(r"^([\d.,]+)\s+tin\b", heading)
-            total = int(re.sub(r"[.,]", "", total_match[1])) if total_match else None
-            self.record_page(transaction, empty=page_number == self.start_page and total == 0)
-
-            links: dict[str, tuple[str, Tag]] = {}
-            for item in page.select("article.post-listing h3.post-title > a[href]"):
-                url = urljoin(BASE_URL, item["href"])
-                parts = urlsplit(url)
-                if parts.scheme == "https" and parts.hostname in HOSTS and (match := LISTING_ID.search(parts.path)):
-                    links[match[1]] = (url, item.find_parent("article"))
-            new_ids = links.keys() - seen
-            if not links and re.match(r"^0\s+tin\b", heading):
-                self.checks[transaction].pagination_finished = True
-                break
-            if not new_ids:
-                raise ValueError(f"BDS123 page {page_number} returned no new {transaction} listings.")
-
-            remaining = self.limit - len(records) if self.limit is not None else None
+        def entries(page: BeautifulSoup) -> dict[str, tuple[str, Tag, dict]]:
+            result = {}
             metadata = list_metadata(page)
-            records.extend(islice((
-                build_list_record(card, url, identifier, transaction, scraped_at, run_id, metadata.get(identifier, {}))
-                for identifier, (url, card) in links.items() if identifier in new_ids
-            ), remaining))
-            if self.limit is not None and len(records) == self.limit:
-                return records
-            seen.update(links)
+            for index, card in enumerate(page.select("article.post-listing")):
+                if card.find_parent("aside") is not None:
+                    continue
+                anchor = card.select_one("h3.post-title > a[href]")
+                try:
+                    url = urljoin(BASE_URL, anchor["href"]) if anchor else ""
+                    match = LISTING_ID.search(urlsplit(url).path)
+                except (ValueError, TypeError):
+                    url, match = "", None
+                reference = match[1] if match else f"unknown-{index}"
+                result.setdefault(reference, (url, card, metadata.get(reference, {})))
+            return result
 
-            next_page = False
-            for link in page.select("a.page-link[href]"):
-                target = urlsplit(urljoin(page_url, link["href"]))
-                if target.path == section and parse_qs(target.query).get("page") == [str(page_number + 1)]:
-                    next_page = True
+        def build(reference: str, entry: tuple[str, Tag, dict]) -> Listing:
+            url, card, metadata = entry
+            location = urlsplit(url)
+            match = LISTING_ID.search(location.path)
+            if location.scheme != "https" or location.hostname not in HOSTS or not match or match[1] != reference:
+                raise ValueError(f"BDS123 returned an invalid listing identity or URL for ad {reference}.")
+            return build_list_record(card, url, reference, transaction, scraped_at, run_id, metadata)
+
+        try:
+            for page_number, page in self.iter_listing_pages(transaction):
+                self.check_cancelled()
+                page_url = BASE_URL + section + (f"?page={page_number}" if page_number > 1 else "")
+                if page is None:
+                    self.record_page(transaction)
+                    self.checks[transaction].skipped_pages += 1
+                    continue
+                for attempt in range(REQUEST_RETRIES + 1):
+                    heading = text(page.select_one("h2.box-title")) or ""
+                    expected = "tin bán nhà đất" if transaction == "sale" else "tin cho thuê nhà đất"
+                    if expected not in heading.casefold():
+                        raise ValueError(f"BDS123 returned an unexpected listing page at {page_url}.")
+                    total_match = re.match(r"^([\d.,]+)\s+tin\b", heading)
+                    total = int(re.sub(r"[.,]", "", total_match[1])) if total_match else None
+                    page_entries = entries(page)
+                    if not page_entries and total == 0:
+                        self.record_page(transaction, empty=page_number == self.start_page)
+                        self.checks[transaction].pagination_finished = True
+                        return records
+                    if not any(reference.isdigit() for reference in page_entries) or total == 0:
+                        raise ValueError(f"BDS123 returned an invalid listing structure at {page_url}.")
+                    page_ids = frozenset(page_entries)
+                    if page_ids not in seen_pages and page_entries.keys() - seen:
+                        break
+                    if attempt == REQUEST_RETRIES:
+                        raise ValueError(f"BDS123 page {page_number} repeated {transaction} listings after {attempt + 1} loads.")
+                    print(f"Retrying repeated BDS123 {transaction} page {page_number}, attempt {attempt + 2}/3.", file=sys.stderr, flush=True)
+                    page = self.load_listing_page(lambda: fetch_page(page_url, self.wait_before_request, interval=1), page_url)
+                self.record_page(transaction)
+                seen_pages.add(page_ids)
+                refreshed: dict[int, dict[str, tuple[str, Tag, dict]] | None] = {}
+
+                def reload(reference: str, attempt: int) -> tuple[str, Tag, dict] | None:
+                    if attempt not in refreshed:
+                        refreshed_page = self.load_listing_page(
+                            lambda: fetch_page(page_url, self.wait_before_request, interval=1),
+                            page_url, skip_unavailable=True,
+                        )
+                        if refreshed_page is not None:
+                            refreshed_heading = text(refreshed_page.select_one("h2.box-title")) or ""
+                            if expected not in refreshed_heading.casefold():
+                                raise ValueError(f"BDS123 returned an unexpected listing page at {page_url}.")
+                        refreshed[attempt] = entries(refreshed_page) if refreshed_page is not None else None
+                    page_entries = refreshed[attempt]
+                    return page_entries.get(reference) if page_entries is not None else None
+
+                candidates = ((reference, entry) for reference, entry in page_entries.items() if reference not in seen)
+                for record in self.iter_listing_records(transaction, candidates, build, reload, page_url=page_url):
+                    identifier = record["source_listing_id"]
+                    if identifier in seen:
+                        continue
+                    seen.add(identifier)
+                    records.append(record)
+                    if self.limit is not None and len(records) == self.limit:
+                        return records
+                next_page = False
+                for link in page.select("a.page-link[href]"):
+                    target = urlsplit(urljoin(page_url, link["href"]))
+                    if target.scheme == "https" and target.hostname in HOSTS and target.path == section and parse_qs(target.query).get("page") == [str(page_number + 1)]:
+                        next_page = True
+                        break
+                if not next_page:
+                    self.checks[transaction].pagination_finished = True
                     break
-            if not next_page:
+            else:
                 self.checks[transaction].pagination_finished = True
-                break
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
+            cause = error if isinstance(error, (OSError, ValueError)) else ValueError(f"Invalid BDS123 page data: {error}")
+            raise PartialCrawlError(cause, records) from error
         return records
 
 
