@@ -3,7 +3,7 @@ version: 2
 seeds:
   - name: project_locations
     description: >-
-      Địa chỉ mới của các khu căn hộ có nguồn cơ quan địa phương xác nhận.
+      Địa chỉ mới của các khu căn hộ được cơ quan địa phương hoặc chủ đầu tư xác nhận.
       Chỉ dùng tên dự án trong tiêu đề hoặc địa chỉ tin căn hộ đúng tỉnh;
       bỏ ngữ cảnh gần/cạnh/cách và không ghi đè dấu địa chỉ mới của nguồn.
       Gợi ý vẫn phải tương thích địa bàn và các bằng chứng khác trong dim_location.
@@ -125,11 +125,23 @@ models:
       - name: error_details
         description: >-
           Mảng JSON lỗi; mảng rỗng nghĩa là bản ghi đạt quy tắc kiểm tra.
-          UNCONFIRMED_PRICE và UNCONFIRMED_AREA giữ các giá trị cực trị chưa đủ bằng chứng
-          xác minh trong quarantine, không tự kết luận chúng sai hoặc đưa vào fact.
+          UNCONFIRMED_PRICE và UNCONFIRMED_AREA giữ các giá trị cực trị hoặc đơn vị giá
+          mâu thuẫn chưa đủ bằng chứng xác minh trong quarantine, không đưa vào fact.
         data_tests: [not_null]
       - name: duplicate_rank
         data_tests: [not_null]
+      - name: price_value
+        description: >-
+          Giá tổng VND. Chỉ bổ sung giá thiếu khi nội dung ghi một giá tổng rõ ràng;
+          giá thuê phải gắn trực tiếp đơn vị tháng. Giữ Thỏa thuận, không suy giá từ thị trường.
+          Nếu nguồn lưu nhầm đơn giá/m² hoặc /ha thành giá tổng, chỉ quy đổi khi đơn giá
+          và diện tích có bằng chứng duy nhất, khớp nhau; không nhân lại giá đã quy đổi.
+          Giá tổng hợp lệ từ API Nhà Tốt được ưu tiên, không ghi đè bằng đơn giá trong mô tả.
+      - name: area_value
+        description: >-
+          Diện tích m²; chỉ bổ sung giá trị thiếu từ một diện tích rõ ràng trong tiêu đề hoặc mô tả.
+          Không nhân kích thước ngang/dài, không chọn giữa nhiều diện tích hoặc khoảng diện tích;
+          không lấy diện tích sàn sử dụng thay diện tích nguồn còn thiếu.
   - name: stg_valid_listings
     description: Bản ghi hợp lệ, bỏ bản sao giống hệt trong cùng lượt và giữ lịch sử giữa các lượt.
     columns:

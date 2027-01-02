@@ -107,6 +107,8 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
                     suffix := regexp_replace(suffix, '^[[:space:]]*/[[:space:]]*(1[[:space:]]*)?(tháng|th)\M', '', 'i');
                 END IF;
                 IF suffix ~ '^[[:space:]]*(/|[-–—]|đến\M|tới\M|mỗi\M|trên\M|m[²2]|m\^2)'
+                    OR suffix ~ '^[[:space:]]*[(]?[[:space:]]*((usd|eur|aud|cad|sgd|jpy|krw|đô|dollars?)\M|[$€£¥])'
+                    OR prefix ~ '\m(usd|eur|aud|cad|sgd|jpy|krw|đô|dollars?)[[:space:])]*$|[$€£¥][[:space:])]*$'
                     OR (suffix ~ '^[[:space:]]*[0-9]' AND suffix !~ '^[[:space:]]*[0-9]+([.,][0-9]+)*[[:space:]]*m[[:space:]]*(²|2|\^[[:space:]]*2)(?=[^[:alnum:]]|$)')
                     OR prefix ~ '([-–—]|\mđến|\mtới)[[:space:]]*$'
                     OR prefix ~ '\m(từ|khoảng|trên|dưới|hơn|gần|nhỉnh|tầm)[[:space:]]*$'
@@ -124,14 +126,98 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
         END;
         $fn$;
 
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.area_price_evidence(value text, transaction text)
+        RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $fn$
+        DECLARE
+            content text; remaining text; prefix text; suffix text; quote text[];
+            position integer; consumed integer := 0; amounts numeric[];
+            result jsonb := '[]'::jsonb;
+        BEGIN
+            content := lower(normalize(coalesce(value, ''), NFC));
+            remaining := content;
+            LOOP
+                quote := regexp_match(remaining,
+                    '(([0-9]+(?:[.,][0-9]+)*)[[:blank:]]*(tỷ|tỉ|triệu|tr|nghìn|ngàn|k|đồng|vnd|đ)(?:[[:blank:]]*đ(?:ồng)?)?[[:blank:]]*/[[:blank:]]*(m[[:blank:]]*(?:²|2|\^[[:blank:]]*2)|ha))(?=[^[:alnum:]]|$)');
+                EXIT WHEN quote IS NULL;
+                position := strpos(remaining, quote[1]);
+                prefix := left(content, consumed + position - 1);
+                consumed := consumed + position - 1 + length(quote[1]);
+                remaining := substring(content from consumed + 1);
+                suffix := remaining;
+                IF transaction = 'rent' THEN
+                    IF suffix !~ '^[[:blank:]]*/[[:blank:]]*(1[[:blank:]]*)?(tháng|th)\M'
+                    THEN CONTINUE; END IF;
+                    suffix := regexp_replace(suffix, '^[[:blank:]]*/[[:blank:]]*(1[[:blank:]]*)?(tháng|th)\M', '');
+                END IF;
+                IF prefix ~ '(phí|quản lý|dịch vụ|nội thất|đặt cọc|vay|doanh thu|thu nhập|giá thị trường|giá tham khảo)[^,;.!?\n]{0,50}$'
+                    OR prefix ~ '\m(từ|khoảng|trên|dưới|hơn|gần|nhỉnh|tầm)[[:blank:]]*$'
+                    OR prefix ~ '([0-9.,]|[-–—])[[:blank:]]*$'
+                    OR suffix ~ '^[[:blank:]]*[(]?[[:blank:]]*((usd|eur|aud|cad|sgd|jpy|krw|đô|dollars?)\M|[$€£¥])'
+                    OR suffix ~ '^[[:blank:]]*(/|[-–—][[:blank:]]*[0-9]|đến\M|tới\M|trở[[:blank:]]+(lên|xuống)\M)'
+                THEN CONTINUE; END IF;
+                amounts := {{ adapter.quote(target.schema) }}.price_evidence(
+                    quote[2] || ' ' || case when quote[3] = 'k' then 'nghìn' else quote[3] end,
+                    transaction, false);
+                IF cardinality(amounts) = 1 THEN
+                    result := result || jsonb_build_array(jsonb_build_object(
+                        'rate', amounts[1], 'unit_area', case when quote[4] = 'ha' then 10000 else 1 end));
+                END IF;
+            END LOOP;
+            RETURN result;
+        END;
+        $fn$;
+
         CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.listing_value_review(
-            price numeric, area numeric, transaction text, title text, description text)
+            price numeric, area numeric, transaction text, title text, description text, review_unit_price boolean)
         RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $fn$
         DECLARE
             candidates numeric[]; matches numeric[]; title_areas numeric[]; description_areas numeric[];
+            content text; rates jsonb; rate numeric; unit_area numeric; total numeric;
             price_error text; area_error text;
             result_price numeric := price; result_area numeric := area;
         BEGIN
+            IF area IS NULL THEN
+                content := lower(normalize(coalesce(title, '') || E'\n' || coalesce(description, ''), NFC));
+                title_areas := {{ adapter.quote(target.schema) }}.area_evidence(title);
+                description_areas := {{ adapter.quote(target.schema) }}.area_evidence(description);
+                SELECT array_agg(DISTINCT n) INTO candidates FROM unnest(title_areas || description_areas) AS n;
+                IF title_areas IS NOT NULL AND description_areas IS NOT NULL
+                    AND cardinality(candidates) = 1 AND candidates[1] BETWEEN 1 AND 1000000
+                    AND (cardinality(title_areas) = 1 OR content ~ '\m(diện tích([[:space:]]+(đất|công nhận))?|dt([[:space:]]+(đất|cn))?|sổ[[:space:]]+cn|cn[[:space:]]+đủ)[[:space:]:=]+[0-9]+([.,][0-9]+)*[[:space:]]*(m[²2]|ha)(?=[^[:alnum:]]|$)')
+                    AND content !~ '\m(từ|khoảng|hơn|gần|trên|dưới|tầm|xấp xỉ)[[:space:]]+[0-9]+([.,][0-9]+)*[[:space:]]*(m[²2]|ha|hecta)(?=[^[:alnum:]]|$)'
+                    AND content !~ '(m[²2]|ha|hecta)[[:space:]]+trở[[:space:]]+(lên|xuống)\M'
+                    AND content !~ '[0-9][[:space:]]*(hec|hecta|héc)[0-9]'
+                    AND content !~ '[~≈][[:space:]]*[0-9]'
+                    AND content !~ '\m(sổ|diện tích|dt|dtsd|sử dụng|xây dựng|thổ cư)[^,;.!?\n]{0,25}[0-9]+([.,][0-9]+)*[[:space:]]*m\M(?![[:space:]]*[²2])'
+                    AND content !~ '\m(dtsd|diện tích (sàn|sử dụng|xây dựng))\M'
+                    AND content !~ 'm[²2][[:space:]]*/[[:space:]]*(tầng|sàn)\M'
+                    AND content !~ '\m(quy mô|dự án|khu đô thị|khuôn viên)[^;.!?\n]{0,40}[0-9]+([.,][0-9]+)*[[:space:]]*(m[²2]|ha|hecta)(?=[^[:alnum:]]|$)'
+                THEN result_area := candidates[1]; END IF;
+            END IF;
+            IF price IS NULL THEN
+                content := lower(normalize(coalesce(title, '') || E'\n' || coalesce(description, ''), NFC));
+                SELECT array_agg(DISTINCT n) INTO candidates FROM unnest(
+                    {{ adapter.quote(target.schema) }}.price_evidence(title, transaction, true)
+                    || {{ adapter.quote(target.schema) }}.price_evidence(description, transaction, true)) AS n
+                WHERE (transaction = 'sale' AND n BETWEEN 100000 AND 100000000000000)
+                    OR (transaction = 'rent' AND n BETWEEN 10000 AND 100000000000);
+                IF cardinality(candidates) = 1 THEN
+                    SELECT array_agg(DISTINCT n) INTO matches FROM unnest(
+                        {{ adapter.quote(target.schema) }}.price_evidence(title, transaction, false)
+                        || {{ adapter.quote(target.schema) }}.price_evidence(description, transaction, false)) AS n;
+                    IF matches IS DISTINCT FROM candidates THEN candidates := NULL; END IF;
+                END IF;
+                IF transaction = 'rent' AND cardinality(candidates) = 1 THEN
+                    SELECT array_agg(DISTINCT n) INTO matches
+                    FROM regexp_matches(content,
+                        '((?:giá(?:[[:space:]]+thuê)?|cho thuê)[[:space:]]*(?:(?:chỉ|còn|là)[[:space:]]*)*[:=]?[[:space:]]*[0-9]+(?:[.,][0-9]+)*[[:space:]]*(?:triệu|tr|nghìn|ngàn|đồng|vnd|đ)[[:space:]]*/[[:space:]]*(?:tháng|th)\M)', 'g') AS q(quote)
+                    CROSS JOIN LATERAL unnest({{ adapter.quote(target.schema) }}.price_evidence(q.quote[1], transaction, true)) AS n;
+                    IF matches IS DISTINCT FROM candidates THEN candidates := NULL; END IF;
+                END IF;
+                IF cardinality(candidates) = 1
+                    AND content !~ '\m(tỷ|tỉ|triệu|tr|đồng|vnd|đ)[[:space:]]+trở[[:space:]]+(lên|xuống)\M'
+                THEN result_price := candidates[1]; END IF;
+            END IF;
             IF (transaction = 'sale' AND (price BETWEEN 0.01 AND 99999.99 OR price > 100000000000000))
                 OR (transaction = 'rent' AND (price BETWEEN 0.01 AND 9999.99 OR price > 100000000000)) THEN
                 SELECT array_agg(DISTINCT n) INTO candidates FROM unnest(
@@ -154,14 +240,62 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
                     title_areas || description_areas) AS n;
                 SELECT array_agg(DISTINCT n) INTO matches FROM unnest(candidates) AS n
                 WHERE EXISTS (SELECT 1 FROM generate_series(1, 6) AS exponent WHERE area = n * power(10::numeric, exponent));
-                IF area = ANY(candidates) THEN NULL;
-                ELSIF title_areas IS NULL OR description_areas IS NULL THEN area_error := 'UNCONFIRMED_AREA';
+                IF title_areas IS NULL OR description_areas IS NULL THEN area_error := 'UNCONFIRMED_AREA';
+                ELSIF cardinality(title_areas) = 1 AND cardinality(description_areas) = 1
+                    AND title_areas[1] <> description_areas[1]
+                    AND lower(normalize(description, NFC)) ~ '\m(diện tích([[:space:]]+(đất|công nhận))?|dt)[[:space:]:=]+[0-9]+([.,][0-9]+)*[[:space:]]*(m[²2]|ha|hecta)(?=[^[:alnum:]]|$)'
+                THEN area_error := 'UNCONFIRMED_AREA';
+                ELSIF area = ANY(candidates) THEN NULL;
                 ELSIF cardinality(matches) = 1 THEN result_area := matches[1];
                 ELSIF area = price AND cardinality(candidates) = 1 THEN result_area := candidates[1];
                 ELSE area_error := 'UNCONFIRMED_AREA'; END IF;
             END IF;
+            IF review_unit_price AND price > 0 AND result_area > 1 THEN
+                SELECT jsonb_agg(DISTINCT q) INTO rates FROM jsonb_array_elements(
+                    {{ adapter.quote(target.schema) }}.area_price_evidence(title, transaction)
+                    || {{ adapter.quote(target.schema) }}.area_price_evidence(description, transaction)) AS q;
+                IF jsonb_array_length(rates) = 1 THEN
+                    rate := (rates -> 0 ->> 'rate')::numeric;
+                    unit_area := (rates -> 0 ->> 'unit_area')::numeric;
+                    IF price = rate AND result_area <> unit_area THEN
+                        title_areas := {{ adapter.quote(target.schema) }}.area_evidence(title);
+                        description_areas := {{ adapter.quote(target.schema) }}.area_evidence(description);
+                        SELECT array_agg(DISTINCT n) INTO candidates FROM unnest(title_areas || description_areas) AS n;
+                        total := rate * result_area / unit_area;
+                        SELECT array_agg(DISTINCT n) INTO matches FROM unnest(
+                            {{ adapter.quote(target.schema) }}.price_evidence(title, transaction, true)
+                            || {{ adapter.quote(target.schema) }}.price_evidence(description, transaction, true)) AS n;
+                        IF title_areas IS NOT NULL AND description_areas IS NOT NULL
+                            AND cardinality(candidates) = 1 AND candidates[1] = result_area
+                            AND (matches IS NULL OR matches = ARRAY[total])
+                            AND ((transaction = 'sale' AND total BETWEEN 100000 AND 100000000000000)
+                                OR (transaction = 'rent' AND total BETWEEN 10000 AND 100000000000))
+                        THEN result_price := total; price_error := NULL;
+                        ELSE price_error := 'UNCONFIRMED_PRICE'; END IF;
+                    END IF;
+                ELSIF jsonb_array_length(rates) > 1 AND EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(rates) AS q
+                    WHERE (q ->> 'rate')::numeric = price AND (q ->> 'unit_area')::numeric <> result_area
+                ) THEN price_error := 'UNCONFIRMED_PRICE';
+                END IF;
+            END IF;
             RETURN jsonb_build_object('price', result_price, 'area', result_area, 'price_error', price_error, 'area_error', area_error);
         END;
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.listing_value_review(
+            price numeric, area numeric, transaction text, title text, description text)
+        RETURNS jsonb LANGUAGE sql IMMUTABLE AS $fn$
+            SELECT {{ adapter.quote(target.schema) }}.listing_value_review(price, area, transaction, title, description, true);
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.project_at_location(value text, pattern text)
+        RETURNS boolean LANGUAGE sql IMMUTABLE STRICT AS $fn$
+            SELECT content ~* pattern
+                AND content !~* ('(gần|cách|cạnh|giáp|đối diện|sát|kề|đến|tới|lân cận|không thuộc)[^,;.!?\n]{0,50}(' || pattern || ')')
+                AND content !~* ('\mview[[:space:]]+((hướng|về|sang|nhìn ra|trực diện|toàn cảnh)[[:space:]]+)?(' || pattern || ')')
+            FROM (SELECT regexp_replace(normalize(value, NFC),
+                '\mgần[[:space:]]+full[[:space:]]+(đồ|nội thất)\M', 'full nội thất', 'gi') AS content) cleaned;
         $fn$;
 
         CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.try_date(value text)
@@ -183,7 +317,7 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
                 RETURN NULL;
             END IF;
             RETURN value::timestamptz;
-        EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
+        EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow OR SQLSTATE '22009' THEN
             RETURN NULL;
         END;
         $fn$;
@@ -196,7 +330,7 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
             candidates integer[] := ARRAY[]::integer[];
         BEGIN
             IF value IS NULL THEN RETURN candidates; END IF;
-            content := lower(regexp_replace(replace(replace(value, '&nbsp;', ' '), chr(160), ' '), '<[^>]*>', ' ', 'g'));
+            content := lower(regexp_replace(replace(replace(normalize(value, NFC), '&nbsp;', ' '), chr(160), ' '), '<[^>]*>', ' ', 'g'));
             IF content ~ '(^|[^[:alnum:]])[0-9]+[[:space:]]*([-–—/+]|đến|tới|hoặc|hay|or)[[:space:]]*[0-9]+[[:space:]]*(pn\M|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)'
                 OR content ~ '(^|[^[:alnum:]])[0-9]+[.,][[:space:]]*[0-9]+[[:space:]]*(pn\M|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)'
                 OR content ~ '(pn|phòng[[:space:]]*ngủ|phong[[:space:]]*ngu|bedrooms?)[[:space:]]*[:=]?[[:space:]]*[0-9]+[[:space:]]*([-–—/+]|đến|tới|hoặc|hay|or)[[:space:]]*[0-9]+'
@@ -279,8 +413,9 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
             explicit_current boolean;
             result jsonb := '[]'::jsonb;
         BEGIN
-            IF value IS NULL OR value !~* '(phường|xã|đặc khu|thị trấn|p[.]|x[.])' THEN RETURN result; END IF;
-            remaining := regexp_replace(normalize(value, NFC), '<(br[[:space:]]*/?|/p|/div)[[:space:]]*>', E'\n', 'gi');
+            remaining := normalize(value, NFC);
+            IF remaining IS NULL OR remaining !~* '(phường|xã|đặc khu|thị trấn|p[.]|x[.])' THEN RETURN result; END IF;
+            remaining := regexp_replace(remaining, '<(br[[:space:]]*/?|/p|/div)[[:space:]]*>', E'\n', 'gi');
             remaining := regexp_replace(replace(replace(remaining, '&nbsp;', ' '), chr(160), ' '), '<[^>]*>', ' ', 'g');
             remaining := regexp_replace(remaining, '(^|[\n])[^\n]*(liên hệ|môi giới|văn phòng|công ty)[^\n]*(phường|xã|p[.])[^\n]*', E'\n', 'gi');
             remaining := regexp_replace(remaining, '(phường|xã|đặc khu|thị trấn)[[:blank:]]+mới[[:blank:]]*:[[:blank:]]*', 'nay thuộc \1 ', 'gi');
@@ -326,8 +461,13 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
             candidates text[] := ARRAY[]::text[];
         BEGIN
             IF value IS NULL THEN RETURN candidates; END IF;
-            content := regexp_replace(value, '<(br[[:space:]]*/?|/p|/div)[[:space:]]*>', E'\n', 'gi');
+            content := regexp_replace(normalize(value, NFC), '<(br[[:space:]]*/?|/p|/div)[[:space:]]*>', E'\n', 'gi');
             content := regexp_replace(replace(replace(content, '&nbsp;', ' '), chr(160), ' '), '<[^>]*>', ' ', 'g');
+            content := regexp_replace(content,
+                '(đường[[:blank:]]+liên)[[:blank:]]+(phường|huyện)\M', '\1_\2', 'gi');
+            content := regexp_replace(content, '\m(huyện)[[:blank:]]+(lộ)\M', '\1_\2', 'gi');
+            content := regexp_replace(content,
+                '\m(đường|phố|ngõ|ngách|hẻm)[[:blank:]]+[0-9]+[.,][0-9]+[[:blank:]]*m\M', '\1 nội bộ', 'gi');
             content := regexp_replace(content,
                 '(^|[\n])[^\n]*(liên hệ|môi giới|văn phòng|công ty)[^\n]*(địa chỉ|đ/c|đc)[[:space:]]*:[^\n]*', E'\n', 'gi');
             FOR matches IN SELECT regexp_matches(content,
@@ -335,11 +475,14 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
             LOOP
                 prefix := lower(matches[2]);
                 candidate := btrim(split_part(matches[4], ',', 1));
+                candidate := regexp_replace(candidate,
+                    '[[:blank:]_]+[^[:alnum:]/]*(diện tích|dt|kết cấu)\M.*$', '', 'i');
                 IF prefix ~ '(liên hệ|môi giới|văn phòng|công ty|giao dịch)' THEN CONTINUE; END IF;
                 IF candidate ~* '^(số[[:space:]]+)?[0-9]{1,5}[[:alpha:]]?(/[0-9[:alpha:]-]+)*[[:space:]]+[[:alpha:]]'
                     AND candidate !~* '(triệu|tỷ|m2|m²|liên hệ|điện thoại|gần|cách)'
                     AND candidate !~* '^[0-9]+[[:space:]]+(mặt tiền|tầng|lầu|pn|phòng)\M' THEN
-                    candidates := array_append(candidates, candidate);
+                    candidates := array_append(candidates,
+                        regexp_replace(candidate, '(liên|huyện)_(phường|huyện|lộ)\M', '\1 \2', 'gi'));
                 END IF;
             END LOOP;
             FOR matches IN SELECT regexp_matches(content,
@@ -347,6 +490,7 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
             LOOP
                 prefix := lower(matches[2]);
                 IF prefix ~ '(gần|cách|kết nối|đi ra|ra tới|liên hệ|môi giới|văn phòng|công ty|quy hoạch)'
+                    OR prefix ~ '[0-9]+([.,][0-9]+)*[[:blank:]]*(m|km)\M[^,;.!?\n]{0,15}\m(ra|đến|tới)\M'
                     OR prefix ~ '\m(từ|ra|qua|đến|tới)[[:space:]]*$'
                     OR prefix ~ '\mthành[[:space:]]*$'
                     OR coalesce(matches[3], '') ~* '^[0-9]+m[[:blank:]]+$'
@@ -359,7 +503,12 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
                     ~* '\m(đường|phố|ngõ|ngách|hẻm|quốc lộ|tỉnh lộ|đại lộ)[[:space:]]+'
                 THEN CONTINUE; END IF;
                 candidate := regexp_replace(candidate,
-                    '[[:space:]]+(thuộc|tại|diện tích|dt|giá|kết cấu|nhà|hẻm|ngõ|rộng|ngang|dài|gần|cách|liên hệ|lh|sổ|pháp lý|ô tô|oto|xe hơi|thông|view|chỉ|đẹp|bán|cho thuê|kinh doanh|kd|hướng|tọa lạc|toạ lạc|phường|quận|xã|huyện|thành phố|p[.]|q[.]|tp[.]|kdc|kđt|khu dân cư|khu đô thị|tòa|toà|chung cư|dự án|tầng|lầu|vỉa hè|vị trí|với|\+|[-–—][[:space:]]|\|).*$', '', 'i');
+                    '[[:space:]]+((thuộc|tại|diện tích|dt|giá|kết cấu|nhà|hẻm|ngõ|rộng|ngang|gần|cách|liên hệ|lh|sổ|pháp lý|ô tô|oto|xe hơi|thông|view|chỉ|đẹp|bán|cho thuê|kinh doanh|kd|hướng|tọa lạc|toạ lạc|địa chỉ|đc|phường|quận|xã|huyện|thành phố|kdc|kđt|khu dân cư|khu đô thị|tòa|toà|chung cư|dự án|tầng|lầu|trệt|lửng|vỉa hè|vị trí|với)\M|p[.]|q[.]|tp[.]|đ/c|dài[[:space:]]+[0-9]|\+|[-–—][[:space:]]|\|).*$', '', 'i');
+                candidate := regexp_replace(candidate,
+                    '[[:space:]]+[0-9]+([.,][0-9]+)?[[:blank:]]*[x×*][[:blank:]]*[0-9]+.*$', '', 'i');
+                candidate := regexp_replace(candidate,
+                    '^((đường|phố)[[:space:]]+(số[[:space:]]+)?[0-9]+[[:alpha:]]?)[[:space:]]+khu\M.*$', '\1', 'i');
+                candidate := regexp_replace(candidate, '(liên|huyện)_(phường|huyện|lộ)\M', '\1 \2', 'gi');
                 candidate := btrim(regexp_replace(candidate, '[[:space:]]+', ' ', 'g'), ' -:');
                 street := regexp_replace(candidate, '^(số[[:space:]]+)?[0-9]{1,5}[[:alpha:]]?(/[0-9[:alpha:]-]+)*[[:space:]]+', '', 'i');
                 street_name := regexp_replace(street, '^(đường|phố|ngõ|ngách|hẻm|quốc lộ|tỉnh lộ|đại lộ)[[:space:]]+', '', 'i');
@@ -367,13 +516,62 @@ CREATE SCHEMA IF NOT EXISTS {{ adapter.quote(target.schema) }};
                     OR street ~* '^(đường|phố|ngõ|ngách|hẻm)$'
                     OR street_name ~* '\m(và|hoặc)\M'
                     OR NOT (street_name ~ '^[[:upper:]0-9]' OR street_name ~* '^(số[[:space:]]+[0-9]|ql[[:space:]]*[0-9]|đt[[:space:]]*[0-9])')
-                    OR candidate ~* '[[:space:]][0-9]+[[:space:]]*(m2|m²|tầng|lầu|triệu|tỷ)\M'
+                    OR candidate ~* '[[:space:]][0-9]+([.,][0-9]+)?[[:space:]]*(m2|m²|tầng|lầu|triệu|tỷ|tỉ|tr|ty|nghìn)\M'
+                    OR candidate ~* '\m(thang máy|ban công|thanh toán)\M'
                     OR candidate ~* '^(phố|đường)[[:space:]]+([0-9]+[[:space:]]+)?(tầng|lầu|cực|tốt|đẹp|mới|liền kề)\M'
                 THEN CONTINUE; END IF;
                 candidates := array_append(candidates, candidate);
             END LOOP;
             RETURN ARRAY(SELECT min(n) FROM unnest(candidates) AS n
                 GROUP BY {{ adapter.quote(target.schema) }}.geo_key(n) ORDER BY min(n));
+        END;
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.listing_streets(value text, district text)
+        RETURNS text[] LANGUAGE sql IMMUTABLE AS $fn$
+            WITH administrative AS (
+                SELECT {{ adapter.quote(target.schema) }}.admin_key(district, 'district') AS district_key
+            ), candidates AS (
+                SELECT candidate, district_key,
+                    case when district_key ~ '^[0-9]+$' then regexp_replace(candidate,
+                        '([[:space:]]+p[.]?[[:space:]]*[0-9]+)?[[:space:]]+(q[.]?[[:space:]]*|quận[[:space:]]*)' || district_key || '[[:space:]]*$', '', 'i')
+                        else candidate end as without_district
+                FROM administrative CROSS JOIN LATERAL
+                    unnest({{ adapter.quote(target.schema) }}.street_candidates(value)) AS candidate
+            ), cleaned AS (
+                SELECT case when without_district ~* '^(đường|phố|ngõ|ngách|hẻm|quốc lộ|tỉnh lộ|đại lộ)$'
+                    then candidate else without_district end as candidate, district_key
+                FROM candidates
+            )
+            SELECT ARRAY(SELECT DISTINCT candidate FROM cleaned
+                WHERE district_key IS NULL OR district_key ~ '^[0-9]+$'
+                    OR right({{ adapter.quote(target.schema) }}.geo_key(candidate), length(district_key)) <> district_key
+                    OR {{ adapter.quote(target.schema) }}.geo_key(candidate) IN (
+                        SELECT prefix || district_key FROM unnest(ARRAY[
+                            'duong', 'pho', 'ngo', 'ngach', 'hem', 'quoclo', 'tinhlo', 'dailo']) AS prefix)
+                ORDER BY candidate);
+        $fn$;
+
+        CREATE OR REPLACE FUNCTION {{ adapter.quote(target.schema) }}.address_part(value text)
+        RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS $fn$
+        DECLARE
+            content text := btrim(normalize(value, NFC));
+            street text;
+            identifier_prefix text := '(^|[[:space:]])(lô|số|đường|phố|ngõ|ngách|hẻm|tòa|toà|block|khu|quốc lộ|tỉnh lộ|đại lộ|căn([[:space:]]+hộ)?|nhà|tầng)$';
+        BEGIN
+            content := regexp_replace(content,
+                '[[:blank:]_-]*[^[:alnum:]/][^[:alnum:]/]{0,12}(diện tích|kết cấu|giá[[:blank:]]+(bán|thuê))\M.*$', '', 'i');
+            IF content ~* '^(diện tích|kết cấu|giá[[:blank:]]+(bán|thuê))\M' THEN RETURN NULL; END IF;
+            street := regexp_replace(content,
+                '[[:space:]]+[pf]([.][[:space:]]*|[[:space:]]+|(?=[0-9]))[^,;]{0,80}?q[.]?[[:space:]]*[0-9]+[[:space:]]*(cũ)?[[:space:].]*$', '', 'i');
+            IF street !~* identifier_prefix THEN content := street; END IF;
+            street := regexp_replace(content,
+                '[[:space:]]+q[.]?[[:space:]]*[0-9]+[[:space:]]*(cũ)?[[:space:].]*$', '', 'i');
+            IF street !~* identifier_prefix THEN content := street; END IF;
+            street := regexp_replace(content,
+                '[[:space:]]+[pf]([.][[:space:]]*[[:alpha:]]|[[:space:]]+[[:alpha:]]|[.]?[[:space:]]*[0-9]+([[:space:]#.]|$))[^,;]*$', '', 'i');
+            IF street !~* identifier_prefix THEN content := street; END IF;
+            RETURN nullif(btrim(content, ' .-'), '');
         END;
         $fn$;
 
@@ -472,9 +670,9 @@ with province_aliases as (
         {{ adapter.quote(target.schema) }}.try_timestamp(scraped_at_reported) as scraped_at,
         case
             when price_reported is null then 'unknown'
-            when lower(btrim(regexp_replace(replace(price_reported, chr(160), ' '), '[[:space:]]+', ' ', 'g'))) in ('thỏa thuận', 'thoả thuận') then 'negotiable'
+            when lower(btrim(regexp_replace(replace(normalize(price_reported, NFC), chr(160), ' '), '[[:space:]]+', ' ', 'g'))) in ('thỏa thuận', 'thoả thuận') then 'negotiable'
             else 'fixed'
-        end as price_type
+        end as price_type_reported
     from extracted e
     left join {{ ref('sources') }} s on e.source_name = s.source_name
 ), reviewed as (
@@ -482,13 +680,21 @@ with province_aliases as (
         (transaction_type = 'sale' and (price_numeric between 0.01 and 99999.99 or price_numeric > 100000000000000))
         or (transaction_type = 'rent' and (price_numeric between 0.01 and 9999.99 or price_numeric > 100000000000))
         or area_numeric > 1000000 or area_numeric > 0 and area_numeric < 1
-    then {{ adapter.quote(target.schema) }}.listing_value_review(price_numeric, area_numeric, transaction_type, title, description)
+        or area_reported is null or price_reported is null
+        or source_name <> 'nhatot' and price_numeric > 0 and area_numeric > 1 and coalesce(title, '') || ' ' || coalesce(description, '')
+            ~* '/[[:blank:]]*(m[[:blank:]]*(²|2|\^[[:blank:]]*2)|ha)(?=[^[:alnum:]]|$)'
+    then {{ adapter.quote(target.schema) }}.listing_value_review(
+        price_numeric, area_numeric, transaction_type, title, description, source_name <> 'nhatot')
     end as value_review
     from parsed p
 ), typed as materialized (
     select r.*,
-        coalesce((value_review ->> 'price')::numeric, price_numeric) as price_value,
-        coalesce((value_review ->> 'area')::numeric, area_numeric) as area_value
+        case when price_reported is not null and price_numeric is null then null
+            else coalesce((value_review ->> 'price')::numeric, price_numeric) end as price_value,
+        case when area_reported is not null and area_numeric is null then null
+            else coalesce((value_review ->> 'area')::numeric, area_numeric) end as area_value,
+        case when price_type_reported = 'unknown' and (value_review ->> 'price') is not null
+            then 'fixed' else price_type_reported end as price_type
     from reviewed r
 ), location_inputs as materialized (
     select distinct location_input_key, source_name, province_reported, district_reported,
@@ -530,9 +736,9 @@ with province_aliases as (
     join location_flags n using (location_input_key)
 ), address_hints as materialized (
     select h.*,
-        case when address_partial then {{ adapter.quote(target.schema) }}.street_candidates(title)
+        case when address_partial then {{ adapter.quote(target.schema) }}.listing_streets(title, district_name)
             else ARRAY[]::text[] end as title_streets,
-        case when address_partial then {{ adapter.quote(target.schema) }}.street_candidates(description)
+        case when address_partial then {{ adapter.quote(target.schema) }}.listing_streets(description, district_name)
             else ARRAY[]::text[] end as description_streets
     from hints h
 
@@ -584,8 +790,8 @@ with province_aliases as (
     join {{ ref('project_locations') }} p on p.province_name = h.province_name
         and h.property_type_code = 'apartment' and h.address_system is distinct from 'current'
         and (
-            (h.title ~* p.title_pattern and h.title !~* '(gần|cách|cạnh|giáp|đối diện|sát|view|kề|đến|tới)[^,;.!?]{0,50}vinhomes')
-            or (h.address_reported ~* p.title_pattern and h.address_reported !~* '(gần|cách|cạnh|giáp|đối diện|sát|view|kề|đến|tới)[^,;.!?]{0,50}vinhomes')
+            {{ adapter.quote(target.schema) }}.project_at_location(h.title, p.title_pattern)
+            or {{ adapter.quote(target.schema) }}.project_at_location(h.address_reported, p.title_pattern)
         )
 ), ward_hints as (
     select source_file, source_record_index,
@@ -671,7 +877,7 @@ with province_aliases as (
                     jsonb_build_object('field', 'price', 'code', 'INVALID_PRICE', 'message', 'Expected a positive finite price that fits numeric(24,2)') end,
                 case when value_review ->> 'price_error' is not null then
                     jsonb_build_object('field', 'price', 'code', value_review ->> 'price_error',
-                        'message', 'Extreme source price lacks a reliable matching total price; review the original record') end,
+                        'message', 'Source price or per-area unit lacks consistent total-price evidence; review the original record') end,
                 case when area_reported is not null and (
                     area_value is null or area_value <= 0
                     or area_value >= 10000000000000000::numeric

@@ -1,3 +1,8 @@
 province_name,title_pattern,ward_code,ward_name,source_url
-Hà Nội,\mvinhomes\s+smart\s+city\M,00634,Phường Tây Mỗ,https://taymo.hanoi.gov.vn/tin-tuc-su-kien/tang-cuong-phoi-hop-bao-dam-an-ninh-trat-tu-tai-cac-khu-chung-cu-cao-tang-tren-dia-ban-phuong-tay-mo-2696260413163756519.htm
-Hà Nội,\mvinhomes\s+ocean\s+park\M(?![[:space:]()_-]*[0-9])|\mvinhomes\s+ocean\s+park[[:space:]()_-]+1\M,00565,Xã Gia Lâm,https://gialam.hanoi.gov.vn/chi-dao-cua-dia-phuong/ubnd-xa-gia-lam-hop-trien-khai-chu-truong-va-du-kien-phuong-an-thanh-lap-cac-to-dan-pho-trong-khu-do-thi-gia-lam-vinhomes-ocean-park-277326060618442864.htm
+Hà Nội,\m(vinhomes\s+|vin\s*)?smart\s*city\M,00634,Phường Tây Mỗ,https://taymo.hanoi.gov.vn/tin-tuc-su-kien/tang-cuong-phoi-hop-bao-dam-an-ninh-trat-tu-tai-cac-khu-chung-cu-cao-tang-tren-dia-ban-phuong-tay-mo-2696260413163756519.htm
+Hà Nội,\m(vinhomes\s+|vinhome\s+|vh\s+)?ocean\s*park\M(?![[:space:]()_-]*[0-9])|\m(vinhomes\s+|vinhome\s+|vh\s+)?ocean\s*park[[:space:]()_-]+1\M,00565,Xã Gia Lâm,https://gialam.hanoi.gov.vn/chi-dao-cua-dia-phuong/ubnd-xa-gia-lam-hop-trien-khai-chu-truong-va-du-kien-phuong-an-thanh-lap-cac-to-dan-pho-trong-khu-do-thi-gia-lam-vinhomes-ocean-park-277326060618442864.htm
+Hồ Chí Minh,\m(vinhomes?\s+)?grand\s+park\M,26833,Phường Long Bình,https://market.vinhomes.vn/du-an/vinhomes-grand-park
+Hà Nội,\mmasteri\s+west\s+heights\M,00634,Phường Tây Mỗ,https://moc.gov.vn/Images/editor/files/BC%20tinh%20hinh%20so%20huu%20nha/2026/So%20NNvaMT%20Ha%20Noi_541-VPDKDD-DK-CGCN_13012026.pdf
+Hà Nội,\m(vinhomes\s+)?west\s+point\M,00592,Phường Từ Liêm,https://moc.gov.vn/Images/editor/files/BC%20tinh%20hinh%20so%20huu%20nha/2026/So%20NNvaMT%20Ha%20Noi_6698-VPDKDD-DK-CGCN_22042026.pdf
+Hà Nội,\m(vinhomes\s+)?royal\s+city\M,00367,Phường Thanh Xuân,https://vincom.com.vn/vincom-mega-mall-royal-city
+Hà Nội,\m(vinhomes\s+)?times\s+city\M,00283,Phường Vĩnh Tuy,https://vincom.com.vn/vincom-mega-mall-times-city

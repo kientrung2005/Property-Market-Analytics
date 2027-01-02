@@ -2,6 +2,15 @@
 with province_aliases as (
     select unnest(string_to_array(alias_keys, '|')) as alias_key
     from {{ ref('provinces') }}
+), ward_admin_keys as materialized (
+    select ward_code, array_agg(distinct name_key) as names
+    from {{ ref('ward_map') }}
+    cross join lateral (values
+        ({{ schema }}.admin_key(district_old, 'district')),
+        ({{ schema }}.admin_key(ward_old, 'ward'))
+    ) old_names(name_key)
+    where name_key is not null
+    group by ward_code
 )
 select
     s.listing_fact_key,
@@ -23,7 +32,9 @@ select
     s.address_clean,
     s.address_source,
     case when l.ward_code is not null and (
-        ad.detail is null or ad.detail !~* '\m(phường|quận|xã|huyện|thành phố)\M'
+        ad.detail is null or regexp_replace(ad.detail,
+            '\m(liên[[:space:]]+phường|liên[[:space:]]+huyện|huyện[[:space:]]+lộ|(đường|phố)[[:space:]]+xã[[:space:]]+đàn)\M', '', 'gi')
+            !~* '\m(phường|quận|xã|huyện|thành phố)\M'
     ) then concat_ws(', ', ad.detail, l.ward_name, l.province_name) end as address_normalized,
     s.price_vnd,
     s.price_type,
@@ -40,17 +51,26 @@ from {{ ref('stg_valid_listings') }} s
 left join {{ ref('dim_source') }} ds on s.source_key = ds.source_key
 left join {{ ref('dim_property_type') }} p on s.property_type_code = p.property_type_code
 left join {{ ref('dim_location') }} l on s.location_key = l.location_key
+left join ward_admin_keys old_admin on l.ward_code = old_admin.ward_code
 left join lateral (
     select string_agg(btrim(part), ', ' order by position) as detail
-    from regexp_split_to_table(coalesce(s.address_clean, ''), E'[,;\n\r]+')
-        with ordinality as parts(part, position)
+    from regexp_split_to_table(case when normalize(coalesce(s.address_clean, ''), NFC)
+        ~* '^[^[:alnum:]]*(bán|cho[[:space:]]+thuê|cần[[:space:]]+bán|chính[[:space:]]+chủ)\M'
+        then '' else coalesce(s.address_clean, '') end, E'[,;\n\r]+')
+        with ordinality as parts(raw_part, position)
+    cross join lateral (select {{ schema }}.address_part(raw_part) as part offset 0) cleaned
     where nullif(btrim(part), '') is not null
-        and btrim(part) !~* '^(phường[[:space:]]|xã[[:space:]]|thị trấn[[:space:]]|đặc khu[[:space:]]|quận[[:space:]]|huyện[[:space:]]|thị xã[[:space:]]|thành phố[[:space:]]|p[.]|q[.]|x[.]|h[.]|tt[.]|tx[.]|tp[.])'
+        and btrim(part) !~* '^(phường[[:space:]]|xã[[:space:]]|thị trấn[[:space:]]|đặc khu[[:space:]]|quận[[:space:]]|huyện[[:space:]]|thị xã[[:space:]]|thành phố[[:space:]]|p[.]|q[.]|x[.]|h[.]|tt[.]|tx[.]|tp[.]|[pq][[:space:]]*[0-9]+[[:space:]]*$)'
         and {{ schema }}.geo_key(part) <> all(array_remove(array[
             {{ schema }}.geo_key(s.province_reported), {{ schema }}.geo_key(l.province_name),
             {{ schema }}.geo_key(s.district_reported), {{ schema }}.geo_key(l.district_name),
             {{ schema }}.geo_key(s.ward_reported), {{ schema }}.geo_key(l.ward_observed),
-            {{ schema }}.geo_key(l.ward_name)], null))
+            {{ schema }}.geo_key(l.ward_name),
+            {{ schema }}.admin_key(l.district_name, 'district'),
+            {{ schema }}.admin_key(s.ward_reported, 'ward'),
+            {{ schema }}.admin_key(l.ward_observed, 'ward'),
+            {{ schema }}.admin_key(l.ward_name, 'ward')], null))
+        and {{ schema }}.geo_key(part) <> all(coalesce(old_admin.names, array[]::text[]))
         and not exists (
             select 1 from province_aliases pa where pa.alias_key = {{ schema }}.geo_key(part)
         )

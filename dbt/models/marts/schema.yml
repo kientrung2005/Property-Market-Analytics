@@ -59,8 +59,8 @@ models:
       Giá bán tổng và giá thuê tháng, tách Thỏa thuận và Chưa biết.
       Sáu khoảng giá số cho mỗi loại giao dịch. Các mốc dựa trên phân bố 243230 bản ghi từ ba nguồn ngày 2026-12-21;
       trung vị giá số dương là 4.4 tỷ bán và 8 triệu/tháng thuê.
-      Cận dưới bao gồm, cận trên không bao gồm. Nhóm giá không xác nhận giá trị hợp lý;
-      giá cực đoan chưa xác minh vẫn thuộc khoảng tương ứng. Giữ mốc cố định giữa các lần cào.
+      Cận dưới bao gồm, cận trên không bao gồm. Phân khoảng cho các tin đã qua kiểm tra;
+      giá cực đoan chưa xác minh được giữ trong quarantine. Giữ mốc cố định giữa các lần cào.
     columns:
       - name: price_band_key
         data_tests: [unique, not_null]
@@ -113,7 +113,7 @@ models:
       - name: address_normalized
         description: Ghép chi tiết đường/số nhà với xã và tỉnh mới khi ánh xạ duy nhất; bỏ huyện cũ. Null khi chưa xác định hoặc không tách được địa giới khỏi chi tiết.
       - name: address_source
-        description: Nguồn bổ sung địa chỉ; ambiguous giữ địa chỉ nguồn vì có nhiều đường khác nhau. Không suy phường mới từ mô tả.
+        description: Nguồn bổ sung chi tiết đường/số nhà; ambiguous giữ địa chỉ nguồn vì có nhiều đường khác nhau. Ánh xạ phường mới được xử lý riêng trong dim_location.
         data_tests:
           - not_null
           - accepted_values:
@@ -163,7 +163,7 @@ models:
               arguments:
                 values: [fixed, negotiable, unknown]
       - name: area_sqm
-        description: Diện tích m² giữ nguyên phần lẻ từ raw; không làm tròn trước khi tính giá/m² hoặc phân khoảng diện tích.
+        description: Diện tích m² sau kiểm tra và bổ sung từ nội dung khi đủ bằng chứng; không làm tròn trước khi tính giá/m² hoặc phân khoảng diện tích. Giá trị nguồn giữ trong raw.
       - name: price_per_sqm_vnd
         description: Giá tổng chia diện tích; đơn vị đồng/m² khi bán và đồng/m²/tháng khi thuê. Null khi thiếu giá số hoặc diện tích.
       - name: transaction_type
